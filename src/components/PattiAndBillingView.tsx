@@ -232,6 +232,27 @@ function computeLineWeightBreakdown(line: {
   };
 }
 
+function applyLineWeightUpdate<
+  T extends {
+    bags: string;
+    weightPerBagKg: string;
+    grossWeightQuintals: string;
+    weightQuintals: string;
+  },
+>(item: T, patch: Partial<Pick<T, 'bags' | 'weightPerBagKg' | 'grossWeightQuintals'>>): T {
+  const next = { ...item, ...patch };
+  if (Number(next.grossWeightQuintals || 0) > 0) {
+    const nextWb = computeLineWeightBreakdown(next);
+    return { ...next, weightQuintals: String(nextWb.netWeightQuintals) };
+  }
+  const bags = Math.max(0, Math.round(Number(next.bags || 0)));
+  const wtPerBag = Math.max(0, Number(next.weightPerBagKg || 0));
+  if (bags > 0 && wtPerBag > 0) {
+    return { ...next, weightQuintals: String(+(bags * wtPerBag).toFixed(4)) };
+  }
+  return { ...next, weightQuintals: '' };
+}
+
 export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
   lang,
   activeUser,
@@ -324,7 +345,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
     {
       commodityId: stockStatuses[0]?.commodity.id ?? '',
       bags: '',
-      weightPerBagKg: '0.5',
+      weightPerBagKg: '',
       grossWeightQuintals: '',
       weightQuintals: '',
       moisturePct: '0',
@@ -359,7 +380,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
     {
       commodityId: stockStatuses[0]?.commodity.id ?? '',
       bags: '',
-      weightPerBagKg: '0.5',
+      weightPerBagKg: '',
       grossWeightQuintals: '',
       weightQuintals: '',
       rateRupees: '',
@@ -386,7 +407,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
     {
       commodityId: stockStatuses[0]?.commodity.id ?? '',
       bags: '',
-      weightPerBagKg: '0.5',
+      weightPerBagKg: '',
       grossWeightQuintals: '',
       andiges: '1',
       weightQuintals: '',
@@ -429,7 +450,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
     {
       commodityId: stockStatuses[0]?.commodity.id ?? '',
       bags: '',
-      weightPerBagKg: '0.5',
+      weightPerBagKg: '',
       grossWeightQuintals: '',
       andiges: '1',
       weightQuintals: '',
@@ -725,7 +746,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
         {
           commodityId: stockStatuses[0]?.commodity.id ?? '',
           bags: '',
-          weightPerBagKg: '0.5',
+          weightPerBagKg: '',
           grossWeightQuintals: '',
           weightQuintals: '',
           moisturePct: '0',
@@ -804,7 +825,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
         {
           commodityId: stockStatuses[0]?.commodity.id ?? '',
           bags: '',
-          weightPerBagKg: '0.5',
+          weightPerBagKg: '',
           grossWeightQuintals: '',
           weightQuintals: '',
           rateRupees: '',
@@ -1382,7 +1403,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                       {
                         commodityId: stockStatuses[0]?.commodity.id ?? '',
                         bags: '',
-                        weightPerBagKg: '0.5',
+                        weightPerBagKg: '',
                         grossWeightQuintals: '',
                         weightQuintals: '',
                         moisturePct: '0',
@@ -1407,7 +1428,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                     className="p-3.5 rounded-2xl bg-white/75 border border-slate-200/80 space-y-2.5"
                   >
                     <div className="grid grid-cols-2 sm:grid-cols-12 gap-2.5 items-end">
-                      <div className="col-span-2 sm:col-span-3">
+                      <div className="col-span-2 sm:col-span-6">
                         <label className="block text-[11px] text-slate-500 mb-1">
                           Commodity
                         </label>
@@ -1433,7 +1454,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                         </select>
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-1 sm:col-span-3">
                         <label className="block text-[11px] font-semibold text-slate-700 mb-1">Bags (ಚೀಲಗಳು)</label>
                         <input
                           type="number"
@@ -1444,48 +1465,38 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setFpLines((prev) =>
-                              prev.map((item, i) => {
-                                if (i !== idx) return item;
-                                const next = { ...item, bags: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(item.grossWeightQuintals || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((item, i) =>
+                                i === idx ? applyLineWeightUpdate(item, { bags: val }) : item
+                              )
                             );
                           }}
                           className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-1">
-                        <label className="block text-[11px] text-slate-500 mb-1">
+                      <div className="col-span-1 sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                           Wt/Bag (kg)
                         </label>
                         <input
                           type="number"
                           step="0.01"
                           min="0"
-                          placeholder="0.50"
+                          placeholder="Wt/Bag"
                           value={line.weightPerBagKg}
                           onChange={(e) => {
                             const val = e.target.value;
                             setFpLines((prev) =>
-                              prev.map((item, i) => {
-                                if (i !== idx) return item;
-                                const next = { ...item, weightPerBagKg: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(item.grossWeightQuintals || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((item, i) =>
+                                i === idx ? applyLineWeightUpdate(item, { weightPerBagKg: val }) : item
+                              )
                             );
                           }}
-                          className="apple-input w-full font-mono text-xs"
+                          className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-1 sm:col-span-4">
                         <label className="block text-[11px] text-slate-500 mb-1">
                           Gross Wt (Q)
                         </label>
@@ -1498,22 +1509,19 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setFpLines((prev) =>
-                              prev.map((item, i) => {
-                                if (i !== idx) return item;
-                                const next = { ...item, grossWeightQuintals: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(val || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? applyLineWeightUpdate(item, { grossWeightQuintals: val })
+                                  : item
+                              )
                             );
                           }}
                           className="apple-input w-full font-mono text-xs"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] text-slate-500 mb-1">
+                      <div className="col-span-1 sm:col-span-4">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                           Net Wt (Q)
                         </label>
                         <input
@@ -1521,7 +1529,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           step="0.0001"
                           min="0.01"
                           required
-                          placeholder="0.00"
+                          placeholder="Net Wt (Q)"
                           value={
                             Number(line.grossWeightQuintals || 0) > 0
                               ? String(wb.netWeightQuintals)
@@ -1537,11 +1545,11 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                               )
                             );
                           }}
-                          className="apple-input w-full font-mono text-xs"
+                          className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-2 sm:col-span-4">
                         <label className="block text-[11px] text-slate-500 mb-1">
                           Rate / Q (₹)
                         </label>
@@ -2460,7 +2468,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                       {
                         commodityId: stockStatuses[0]?.commodity.id ?? '',
                         bags: '',
-                        weightPerBagKg: '0.5',
+                        weightPerBagKg: '',
                         grossWeightQuintals: '',
                         weightQuintals: '',
                         rateRupees: '',
@@ -2486,7 +2494,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                     className="p-3.5 rounded-2xl bg-white/75 border border-slate-200/80 space-y-2.5"
                   >
                     <div className="grid grid-cols-2 sm:grid-cols-12 gap-2.5 items-end">
-                      <div className="col-span-2 sm:col-span-3">
+                      <div className="col-span-2 sm:col-span-6">
                         <label className="block text-[11px] text-slate-500 mb-1">Commodity</label>
                         <select
                           required
@@ -2510,7 +2518,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                         </select>
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-1 sm:col-span-3">
                         <label className="block text-[11px] font-semibold text-slate-700 mb-1">Bags (ಚೀಲಗಳು)</label>
                         <input
                           type="number"
@@ -2520,46 +2528,36 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setKpLines((prev) =>
-                              prev.map((item, i) => {
-                                if (i !== idx) return item;
-                                const next = { ...item, bags: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(item.grossWeightQuintals || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((item, i) =>
+                                i === idx ? applyLineWeightUpdate(item, { bags: val }) : item
+                              )
                             );
                           }}
                           className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-1">
-                        <label className="block text-[11px] text-slate-500 mb-1">Wt/Bag (kg)</label>
+                      <div className="col-span-1 sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">Wt/Bag (kg)</label>
                         <input
                           type="number"
                           step="0.01"
                           min="0"
-                          placeholder="0.50"
+                          placeholder="Wt/Bag"
                           value={line.weightPerBagKg}
                           onChange={(e) => {
                             const val = e.target.value;
                             setKpLines((prev) =>
-                              prev.map((item, i) => {
-                                if (i !== idx) return item;
-                                const next = { ...item, weightPerBagKg: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(item.grossWeightQuintals || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((item, i) =>
+                                i === idx ? applyLineWeightUpdate(item, { weightPerBagKg: val }) : item
+                              )
                             );
                           }}
-                          className="apple-input w-full font-mono text-xs"
+                          className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-1 sm:col-span-4">
                         <label className="block text-[11px] text-slate-500 mb-1">Gross Wt (Q)</label>
                         <input
                           type="number"
@@ -2570,22 +2568,19 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setKpLines((prev) =>
-                              prev.map((item, i) => {
-                                if (i !== idx) return item;
-                                const next = { ...item, grossWeightQuintals: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(val || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((item, i) =>
+                                i === idx
+                                  ? applyLineWeightUpdate(item, { grossWeightQuintals: val })
+                                  : item
+                              )
                             );
                           }}
                           className="apple-input w-full font-mono text-xs"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] text-slate-500 mb-1">
+                      <div className="col-span-1 sm:col-span-4">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">
                           Net Wt (Q)
                         </label>
                         <input
@@ -2593,6 +2588,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           step="0.0001"
                           min="0.01"
                           required
+                          placeholder="Net Wt (Q)"
                           value={
                             Number(line.grossWeightQuintals || 0) > 0
                               ? String(wb.netWeightQuintals)
@@ -2608,11 +2604,11 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                               )
                             );
                           }}
-                          className="apple-input w-full font-mono text-xs"
+                          className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-2 sm:col-span-4">
                         <label className="block text-[11px] text-slate-500 mb-1">
                           Rate / Q (₹)
                         </label>
@@ -3008,7 +3004,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                       {
                         commodityId: stockStatuses[0]?.commodity.id ?? '',
                         bags: '',
-                        weightPerBagKg: '0.5',
+                        weightPerBagKg: '',
                         grossWeightQuintals: '',
                         andiges: '1',
                         weightQuintals: '',
@@ -3035,7 +3031,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                     className="p-3.5 rounded-2xl bg-white/75 border border-slate-200/80 space-y-2.5"
                   >
                     <div className="grid grid-cols-2 sm:grid-cols-12 gap-2.5 items-end">
-                      <div className="col-span-2 sm:col-span-3">
+                      <div className="col-span-2 sm:col-span-6">
                         <label className="block text-[11px] text-slate-500 mb-1">Commodity</label>
                         <select
                           required
@@ -3057,7 +3053,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                         </select>
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-1 sm:col-span-3">
                         <label className="block text-[11px] font-semibold text-slate-700 mb-1">Bags (ಚೀಲಗಳು)</label>
                         <input
                           type="number"
@@ -3067,46 +3063,36 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setDvLines((prev) =>
-                              prev.map((it, i) => {
-                                if (i !== idx) return it;
-                                const next = { ...it, bags: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(it.grossWeightQuintals || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((it, i) =>
+                                i === idx ? applyLineWeightUpdate(it, { bags: val }) : it
+                              )
                             );
                           }}
                           className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-1">
-                        <label className="block text-[11px] text-slate-500 mb-1">Wt/Bag (kg)</label>
+                      <div className="col-span-1 sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">Wt/Bag (kg)</label>
                         <input
                           type="number"
                           step="0.01"
                           min="0"
-                          placeholder="0.50"
+                          placeholder="Wt/Bag"
                           value={line.weightPerBagKg}
                           onChange={(e) => {
                             const val = e.target.value;
                             setDvLines((prev) =>
-                              prev.map((it, i) => {
-                                if (i !== idx) return it;
-                                const next = { ...it, weightPerBagKg: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(it.grossWeightQuintals || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((it, i) =>
+                                i === idx ? applyLineWeightUpdate(it, { weightPerBagKg: val }) : it
+                              )
                             );
                           }}
-                          className="apple-input w-full font-mono text-xs"
+                          className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-1 sm:col-span-4">
                         <label className="block text-[11px] text-slate-500 mb-1">Gross Wt (Q)</label>
                         <input
                           type="number"
@@ -3117,27 +3103,25 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setDvLines((prev) =>
-                              prev.map((it, i) => {
-                                if (i !== idx) return it;
-                                const next = { ...it, grossWeightQuintals: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(val || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((it, i) =>
+                                i === idx
+                                  ? applyLineWeightUpdate(it, { grossWeightQuintals: val })
+                                  : it
+                              )
                             );
                           }}
                           className="apple-input w-full font-mono text-xs"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] text-slate-500 mb-1">Net Wt (Q)</label>
+                      <div className="col-span-1 sm:col-span-4">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">Net Wt (Q)</label>
                         <input
                           type="number"
                           step="0.0001"
                           min="0.01"
                           required
+                          placeholder="Net Wt (Q)"
                           value={
                             Number(line.grossWeightQuintals || 0) > 0
                               ? String(wb.netWeightQuintals)
@@ -3153,11 +3137,11 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                               )
                             );
                           }}
-                          className="apple-input w-full font-mono text-xs"
+                          className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-2 sm:col-span-4">
                         <label className="block text-[11px] text-slate-500 mb-1">Rate / Q (₹)</label>
                         <input
                           type="number"
@@ -4312,7 +4296,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                       {
                         commodityId: stockStatuses[0]?.commodity.id ?? '',
                         bags: '',
-                        weightPerBagKg: '0.5',
+                        weightPerBagKg: '',
                         grossWeightQuintals: '',
                         andiges: '1',
                         weightQuintals: '',
@@ -4339,7 +4323,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                     className="p-3.5 rounded-2xl bg-white/75 border border-slate-200/80 space-y-2.5"
                   >
                     <div className="grid grid-cols-2 sm:grid-cols-12 gap-2.5 items-end">
-                      <div className="col-span-2 sm:col-span-3">
+                      <div className="col-span-2 sm:col-span-6">
                         <label className="block text-[11px] text-slate-500 mb-1">Commodity</label>
                         <select
                           required
@@ -4361,7 +4345,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                         </select>
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-1 sm:col-span-3">
                         <label className="block text-[11px] font-semibold text-slate-700 mb-1">Bags (ಚೀಲಗಳು)</label>
                         <input
                           type="number"
@@ -4371,22 +4355,17 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setCbLines((prev) =>
-                              prev.map((it, i) => {
-                                if (i !== idx) return it;
-                                const next = { ...it, bags: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(it.grossWeightQuintals || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((it, i) =>
+                                i === idx ? applyLineWeightUpdate(it, { bags: val }) : it
+                              )
                             );
                           }}
                           className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-1">
-                        <label className="block text-[11px] text-slate-500 mb-1">Wt/Bag (kg)</label>
+                      <div className="col-span-1 sm:col-span-3">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">Wt/Bag (kg)</label>
                         <input
                           type="number"
                           step="0.01"
@@ -4396,21 +4375,16 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setCbLines((prev) =>
-                              prev.map((it, i) => {
-                                if (i !== idx) return it;
-                                const next = { ...it, weightPerBagKg: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(it.grossWeightQuintals || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((it, i) =>
+                                i === idx ? applyLineWeightUpdate(it, { weightPerBagKg: val }) : it
+                              )
                             );
                           }}
-                          className="apple-input w-full font-mono text-xs"
+                          className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-1 sm:col-span-4">
                         <label className="block text-[11px] text-slate-500 mb-1">Gross Wt (Q)</label>
                         <input
                           type="number"
@@ -4421,27 +4395,25 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           onChange={(e) => {
                             const val = e.target.value;
                             setCbLines((prev) =>
-                              prev.map((it, i) => {
-                                if (i !== idx) return it;
-                                const next = { ...it, grossWeightQuintals: val };
-                                const nextWb = computeLineWeightBreakdown(next);
-                                return Number(val || 0) > 0
-                                  ? { ...next, weightQuintals: String(nextWb.netWeightQuintals) }
-                                  : next;
-                              })
+                              prev.map((it, i) =>
+                                i === idx
+                                  ? applyLineWeightUpdate(it, { grossWeightQuintals: val })
+                                  : it
+                              )
                             );
                           }}
                           className="apple-input w-full font-mono text-xs"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
-                        <label className="block text-[11px] text-slate-500 mb-1">Net Wt (Q)</label>
+                      <div className="col-span-1 sm:col-span-4">
+                        <label className="block text-[11px] font-semibold text-slate-700 mb-1">Net Wt (Q)</label>
                         <input
                           type="number"
                           step="0.0001"
                           min="0.01"
                           required
+                          placeholder="Net Wt (Q)"
                           value={
                             Number(line.grossWeightQuintals || 0) > 0
                               ? String(wb.netWeightQuintals)
@@ -4457,11 +4429,11 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                               )
                             );
                           }}
-                          className="apple-input w-full font-mono text-xs"
+                          className="apple-input w-full min-w-[90px] font-mono text-sm sm:text-base font-semibold px-2.5 py-1.5"
                         />
                       </div>
 
-                      <div className="sm:col-span-2">
+                      <div className="col-span-2 sm:col-span-4">
                         <label className="block text-[11px] text-slate-500 mb-1">Rate / Q (₹)</label>
                         <input
                           type="number"
