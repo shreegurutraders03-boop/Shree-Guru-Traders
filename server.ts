@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import http from 'http';
 import path from 'path';
@@ -6,7 +7,7 @@ import { getSharedDb } from './src/server/db';
 import { createApiApp } from './src/server/app';
 
 async function startServer() {
-  const db = getSharedDb();
+  const db = await getSharedDb();
   const app = createApiApp(db);
   const PORT = Number(process.env.PORT) || 3000;
   const httpServer = http.createServer(app);
@@ -50,7 +51,12 @@ async function startServer() {
   listenWithRetry();
 
   const shutdown = () => {
-    httpServer.close(() => {
+    httpServer.close(async () => {
+      try {
+        await db.close();
+      } catch {
+        // ignore close errors on shutdown
+      }
       process.exit(0);
     });
   };

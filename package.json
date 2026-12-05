@@ -5,11 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "node node_modules/tsx/dist/cli.mjs server.ts",
-    "start": "node node_modules/tsx/dist/cli.mjs server.ts",
-    "build": "node node_modules/vite/bin/vite.js build",
+    "start": "node dist/server.mjs",
+    "build": "node node_modules/vite/bin/vite.js build && node node_modules/esbuild/bin/esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs",
     "preview": "node node_modules/vite/bin/vite.js preview",
     "test": "node node_modules/vitest/vitest.mjs run",
     "db:migrate:purge": "node node_modules/tsx/dist/cli.mjs src/server/migrations/001_purge_sample_data.ts",
+    "db:migrate:supabase": "node node_modules/tsx/dist/cli.mjs src/server/migrations/002_sqlite_to_supabase.ts",
     "clean": "rm -rf dist server.js",
     "lint": "node node_modules/typescript/bin/tsc --noEmit"
   },
@@ -22,6 +23,7 @@
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "postgres": "^4.2.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "react-is": "^19.3.1",

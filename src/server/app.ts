@@ -1,8 +1,7 @@
 import crypto from 'crypto';
 import express, { Request, Response } from 'express';
-import type Database from 'better-sqlite3';
 import { CorePlatformService } from './services/coreService';
-import { getBootstrapSystemActor } from './db';
+import { DbClient, getBootstrapSystemActor } from './db';
 import { runPurgeSampleDataMigration } from './migrations/001_purge_sample_data';
 import { calculateInterest } from '../shared/math';
 import {
@@ -17,7 +16,7 @@ import {
   UserRole,
 } from '../shared/types';
 
-export function createApiApp(db: Database.Database): express.Express {
+export function createApiApp(db: DbClient): express.Express {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
@@ -58,13 +57,9 @@ export function createApiApp(db: Database.Database): express.Express {
     return true;
   }
 
-  // Active session storage for token-based authentication
-  const activeSessions = new Map<string, { userId: string; expiresAt: number }>();
-  function pruneExpiredSessions(): void {
-    const now = Date.now();
-    for (const [token, session] of activeSessions.entries()) {
-      if (now >= session.expiresAt) activeSessions.delete(token);
-    }
+  // Persistent session helpers backed by user_sessions table (survives Render restarts)
+  async function pruneExpiredSessions(): Promise<void> {
+    await db.run('DELETE FROM user_sessions WHERE expires_at <= ?', Date.now());
   }
 
   const coreService = new CorePlatformService(db);
@@ -72,17 +67,20 @@ export function createApiApp(db: Database.Database): express.Express {
   // Resolve active user from X-SGT-Session-Token or X-SGT-User-Id header.
   // Falls back to bootstrap system actor only when users table is completely empty.
   // Rejects missing, invalid, or spoofed credentials with AUTHENTICATION_FAILED.
-  function resolveActor(req: Request): UserProfile {
-    const allUsers = coreService.listUsers();
+  async function resolveActor(req: Request): Promise<UserProfile> {
+    const allUsers = await coreService.listUsers();
     if (allUsers.length === 0) {
       return getBootstrapSystemActor();
     }
 
     const sessionToken = req.header('x-sgt-session-token');
     if (sessionToken && sessionToken.trim()) {
-      const session = activeSessions.get(sessionToken.trim());
-      if (session && Date.now() < session.expiresAt) {
-        const user = coreService.getUserById(session.userId);
+      const session = await db.get<{ user_id: string; expires_at: number }>(
+        'SELECT user_id, expires_at FROM user_sessions WHERE token = ?',
+        sessionToken.trim()
+      );
+      if (session && Date.now() < Number(session.expires_at)) {
+        const user = await coreService.getUserById(session.user_id);
         if (user && user.status === 'ACTIVE') {
           return user;
         }
@@ -93,7 +91,7 @@ export function createApiApp(db: Database.Database): express.Express {
     const headerUserId = req.header('x-sgt-user-id');
     if (headerUserId && headerUserId.trim()) {
       const cleanId = headerUserId.trim();
-      const user = coreService.getUserById(cleanId);
+      const user = await coreService.getUserById(cleanId);
       if (user && user.status === 'ACTIVE') {
         return user;
       }
@@ -125,52 +123,71 @@ export function createApiApp(db: Database.Database): express.Express {
     if (rawMessage.startsWith('VERSION_CONFLICT:') || rawMessage.startsWith('DUPLICATE_WARNING:')) {
       return res.status(409).json({ error: rawMessage });
     }
-    // Scrub low-level SQLite engine details if an unexpected database constraint error occurs
-    const safeMessage = /SQLITE_/i.test(rawMessage)
+    // Scrub low-level SQLite / Postgres engine details if an unexpected database constraint error occurs
+    const pgCode = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    const isDbError = /SQLITE_/i.test(rawMessage) || ['23505', '23503', '23514', '23502', '22P02'].includes(pgCode);
+    const safeMessage = isDbError
       ? 'Database constraint or integrity check failed.'
       : rawMessage;
     return res.status(400).json({ error: safeMessage });
   }
 
-  // Health & Bootstrap
-  app.get('/api/bootstrap', (req, res) => {
+  // Lightweight unauthenticated health check for UptimeRobot & Render
+  app.get('/api/health', async (_req, res) => {
     try {
-      const actor = resolveActor(req);
-      const settings = coreService.getCompanySettings();
-      const users = coreService.listUsers();
-      const series = coreService.listNumberSeries(settings.currentFinancialYear);
-      const policyVersions = coreService.getPolicyVersions();
-      const issuedNumbers = coreService.listIssuedNumbers();
+      await db.get('SELECT 1 as ok');
+      return res.json({
+        status: 'ok',
+        database: db.dialect,
+        timestamp: new Date().toISOString(),
+      });
+    } catch (err) {
+      return res.status(503).json({
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Database unreachable',
+      });
+    }
+  });
+
+  // Health & Bootstrap
+  app.get('/api/bootstrap', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const settings = await coreService.getCompanySettings();
+      const users = await coreService.listUsers();
+      const series = await coreService.listNumberSeries(settings.currentFinancialYear);
+      const policyVersions = await coreService.getPolicyVersions();
+      const issuedNumbers = await coreService.listIssuedNumbers();
       const canViewAuditAndReports = coreService.hasPermission(actor, PermissionKey.VIEW_REPORTS_AND_AUDIT);
       const auditLogs = canViewAuditAndReports
-        ? coreService.getAuditLogs({ limit: 50, actor })
+        ? await coreService.getAuditLogs({ limit: 50, actor })
         : [];
-      const kycSample = coreService.getRoleFilteredKycSample(actor, false);
-      const stockStatuses = coreService.listCommodityStockStatus();
-      const stockMovements = coreService.listStockMovements();
-      const migrations = coreService.listMigrations();
-      const parties = coreService.listParties();
-      const khata = coreService.getCompanyKhataBook({ actor });
-      const bankAccounts = coreService.listBankAccounts();
-      const cheques = coreService.listCheques();
-      const loans = coreService.listLoans();
-      const loanTransactions = coreService.listLoanTransactions();
-      const farmerPattis = coreService.listFarmerPattis();
-      const kharidiPattis = coreService.listKharidiPattis();
-      const dalaliVikriPattis = coreService.listDalaliVikriPattis();
-      const dalaliKharidiPattis = coreService.listDalaliKharidiPattis();
-      const cashCreditBills = coreService.listCashCreditBills();
-      const buyerCollections = coreService.listBuyerCollections();
-      const expensesCommitments = coreService.listExpensesAndCommitments(actor);
+      const kycSample = await coreService.getRoleFilteredKycSample(actor, false);
+      const stockStatuses = await coreService.listCommodityStockStatus();
+      const stockMovements = await coreService.listStockMovements();
+      const migrations = await coreService.listMigrations();
+      const parties = await coreService.listParties();
+      const khata = await coreService.getCompanyKhataBook({ actor });
+      const bankAccounts = await coreService.listBankAccounts();
+      const cheques = await coreService.listCheques();
+      const loans = await coreService.listLoans();
+      const loanTransactions = await coreService.listLoanTransactions();
+      const farmerPattis = await coreService.listFarmerPattis();
+      const kharidiPattis = await coreService.listKharidiPattis();
+      const dalaliVikriPattis = await coreService.listDalaliVikriPattis();
+      const dalaliKharidiPattis = await coreService.listDalaliKharidiPattis();
+      const cashCreditBills = await coreService.listCashCreditBills();
+      const buyerCollections = await coreService.listBuyerCollections();
+      const expensesCommitments = await coreService.listExpensesAndCommitments(actor);
       const gstRegisters = canViewAuditAndReports
-        ? coreService.getGstSalesPurchaseRegisters()
+        ? await coreService.getGstSalesPurchaseRegisters()
         : [];
-      const dayCloseStatus = coreService.getDayCloseStatus();
-      const dayCloses = coreService.listDayCloses();
-      const validationIssues = coreService.getValidationIssues();
-      const smsOutbox = coreService.listSmsOutbox();
+      const dayCloseStatus = await coreService.getDayCloseStatus();
+      const dayCloses = await coreService.listDayCloses();
+      const validationIssues = await coreService.getValidationIssues();
+      const smsOutbox = await coreService.listSmsOutbox();
       const financialReport = canViewAuditAndReports
-        ? coreService.getComprehensiveFinancialReport()
+        ? await coreService.getComprehensiveFinancialReport()
         : null;
 
       res.json({
@@ -211,21 +228,21 @@ export function createApiApp(db: Database.Database): express.Express {
   });
 
   // Production Database Migration Endpoints
-  app.get('/api/admin/migrations', (req, res) => {
+  app.get('/api/admin/migrations', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       coreService.requirePermission(actor, PermissionKey.MANAGE_SETTINGS);
-      res.json({ migrations: coreService.listMigrations() });
+      res.json({ migrations: await coreService.listMigrations() });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/admin/migrations/purge-sample-data', (req, res) => {
+  app.post('/api/admin/migrations/purge-sample-data', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       coreService.requirePermission(actor, PermissionKey.MANAGE_SETTINGS);
-      const report = runPurgeSampleDataMigration(db);
+      const report = await runPurgeSampleDataMigration(db);
       res.json({ report });
     } catch (err) {
       handleError(res, err);
@@ -233,23 +250,23 @@ export function createApiApp(db: Database.Database): express.Express {
   });
 
   // Stock Status, Commodity Master & Stock Movements (SRS Section 6.1, 6.3, 6.4)
-  app.get('/api/stock/status', (req, res) => {
+  app.get('/api/stock/status', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const commodityId = req.query.commodityId ? String(req.query.commodityId) : undefined;
       res.json({
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(commodityId),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(commodityId),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/stock/commodities', (req, res) => {
+  app.post('/api/stock/commodities', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const created = coreService.createCommodity({
+      const actor = await resolveActor(req);
+      const created = await coreService.createCommodity({
         code: String(req.body.code || ''),
         nameEn: String(req.body.nameEn || ''),
         nameKn: String(req.body.nameKn || ''),
@@ -280,7 +297,7 @@ export function createApiApp(db: Database.Database): express.Express {
           req.body.openingRatePerQuintalPaise ?? req.body.standardRatePerQuintalPaise ?? 0
         );
         const godownLoc = String(req.body.godownLocation || 'MANDI').trim();
-        coreService.recordStockMovement({
+        await coreService.recordStockMovement({
           commodityId: created.id,
           transactionDate: String(req.body.openingDate || new Date().toISOString().slice(0, 10)),
           direction: 'OPENING',
@@ -298,31 +315,31 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         commodity: created,
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/stock/commodities/seed-standard', (req, res) => {
+  app.post('/api/stock/commodities/seed-standard', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const created = coreService.seedSrsStandardCommodities(actor);
+      const actor = await resolveActor(req);
+      const created = await coreService.seedSrsStandardCommodities(actor);
       res.json({
         created,
-        stockStatuses: coreService.listCommodityStockStatus(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.put('/api/stock/commodities/:id', (req, res) => {
+  app.put('/api/stock/commodities/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const updated = coreService.updateCommodity({
+      const actor = await resolveActor(req);
+      const updated = await coreService.updateCommodity({
         id: req.params.id,
         nameEn: String(req.body.nameEn || ''),
         nameKn: String(req.body.nameKn || ''),
@@ -342,17 +359,17 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         commodity: updated,
-        stockStatuses: coreService.listCommodityStockStatus(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/stock/movements', (req, res) => {
+  app.post('/api/stock/movements', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const movement = coreService.recordStockMovement({
+      const actor = await resolveActor(req);
+      const movement = await coreService.recordStockMovement({
         commodityId: String(req.body.commodityId || ''),
         transactionDate: String(req.body.transactionDate || new Date().toISOString().slice(0, 10)),
         direction: req.body.direction,
@@ -379,8 +396,8 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         movement,
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(),
       });
     } catch (err) {
       handleError(res, err);
@@ -388,34 +405,39 @@ export function createApiApp(db: Database.Database): express.Express {
   });
 
   // Auth login with sliding-window brute-force rate limit
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     try {
       const ipKey = `auth:${req.ip || 'local'}`;
       if (!checkRateLimit(ipKey, 15, 60_000)) {
         return res.status(429).json({ error: 'RATE_LIMITED: Too many login attempts. Please wait 60 seconds.' });
       }
       const { username, password } = req.body;
-      const user = coreService.authenticateUser(String(username || ''), String(password || ''));
+      const user = await coreService.authenticateUser(String(username || ''), String(password || ''));
       if (!user) {
         return res.status(401).json({ error: 'Invalid username or password' });
       }
       const sessionToken = crypto.randomBytes(32).toString('hex');
-      pruneExpiredSessions();
-      activeSessions.set(sessionToken, {
-        userId: user.id,
-        expiresAt: Date.now() + 24 * 60 * 60 * 1000,
-      });
+      await pruneExpiredSessions();
+      const nowIso = new Date().toISOString();
+      const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
+      await db.run(
+        'INSERT INTO user_sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)',
+        sessionToken,
+        user.id,
+        expiresAt,
+        nowIso
+      );
       return res.json({ user, sessionToken });
     } catch (err) {
       return handleError(res, err);
     }
   });
 
-  app.post('/api/auth/logout', (req, res) => {
+  app.post('/api/auth/logout', async (req, res) => {
     try {
       const sessionToken = req.header('x-sgt-session-token');
       if (sessionToken && sessionToken.trim()) {
-        activeSessions.delete(sessionToken.trim());
+        await db.run('DELETE FROM user_sessions WHERE token = ?', sessionToken.trim());
       }
       return res.json({ success: true, message: 'Logged out successfully.' });
     } catch (err) {
@@ -423,13 +445,13 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.post('/api/auth/change-password', (req, res) => {
+  app.post('/api/auth/change-password', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const targetUserId = req.body.targetUserId ? String(req.body.targetUserId) : actor.id;
       const currentPasswordPlain = req.body.currentPassword ? String(req.body.currentPassword) : undefined;
       const newPasswordPlain = String(req.body.newPassword || '');
-      const result = coreService.changeUserPassword({
+      const result = await coreService.changeUserPassword({
         targetUserId,
         currentPasswordPlain,
         newPasswordPlain,
@@ -442,20 +464,20 @@ export function createApiApp(db: Database.Database): express.Express {
   });
 
   // Users & RBAC
-  app.get('/api/users', (req, res) => {
+  app.get('/api/users', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       coreService.requirePermission(actor, PermissionKey.VIEW_REPORTS_AND_AUDIT);
-      res.json({ users: coreService.listUsers() });
+      res.json({ users: await coreService.listUsers() });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/users', (req, res) => {
+  app.post('/api/users', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const created = coreService.createUser({
+      const actor = await resolveActor(req);
+      const created = await coreService.createUser({
         id: req.body.id ? String(req.body.id) : undefined,
         username: String(req.body.username || ''),
         passwordPlain: String(req.body.password || ''),
@@ -468,16 +490,16 @@ export function createApiApp(db: Database.Database): express.Express {
             : undefined,
         actor,
       });
-      res.json({ user: created, users: coreService.listUsers() });
+      res.json({ user: created, users: await coreService.listUsers() });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.put('/api/users/:id/permissions', (req, res) => {
+  app.put('/api/users/:id/permissions', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const updated = coreService.updateUserPermissions({
+      const actor = await resolveActor(req);
+      const updated = await coreService.updateUserPermissions({
         targetUserId: req.params.id,
         permissions: (req.body.permissions || []) as PermissionKey[],
         canViewSensitiveKyc: Boolean(req.body.canViewSensitiveKyc),
@@ -490,11 +512,11 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.get('/api/kyc-preview', (req, res) => {
+  app.get('/api/kyc-preview', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const unmask = req.query.unmask === 'true';
-      const sample = coreService.getRoleFilteredKycSample(actor, unmask, {
+      const sample = await coreService.getRoleFilteredKycSample(actor, unmask, {
         farmerId: req.query.farmerId ? String(req.query.farmerId) : undefined,
         farmerName: req.query.farmerName ? String(req.query.farmerName) : undefined,
         bankAccountNo: req.query.bankAccountNo ? String(req.query.bankAccountNo) : undefined,
@@ -507,23 +529,23 @@ export function createApiApp(db: Database.Database): express.Express {
   });
 
   // Company Settings & Policies
-  app.get('/api/settings', (req, res) => {
+  app.get('/api/settings', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        settings: coreService.getCompanySettings(),
-        policyVersions: coreService.getPolicyVersions(),
+        settings: await coreService.getCompanySettings(),
+        policyVersions: await coreService.getPolicyVersions(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.put('/api/settings', (req, res) => {
+  app.put('/api/settings', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const { updates, expectedVersion, reason } = req.body;
-      const updated = coreService.updateCompanySettings({
+      const updated = await coreService.updateCompanySettings({
         updates: updates || {},
         expectedVersion: Number(expectedVersion),
         reason: String(reason || ''),
@@ -531,7 +553,7 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         settings: updated,
-        policyVersions: coreService.getPolicyVersions(),
+        policyVersions: await coreService.getPolicyVersions(),
       });
     } catch (err) {
       handleError(res, err);
@@ -539,23 +561,23 @@ export function createApiApp(db: Database.Database): express.Express {
   });
 
   // Document Number Series & Allocation
-  app.get('/api/numbering/series', (req, res) => {
+  app.get('/api/numbering/series', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const fy = req.query.fy ? String(req.query.fy) : undefined;
       res.json({
-        series: coreService.listNumberSeries(fy),
-        issuedNumbers: coreService.listIssuedNumbers(),
+        series: await coreService.listNumberSeries(fy),
+        issuedNumbers: await coreService.listIssuedNumbers(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.put('/api/numbering/series/:id', (req, res) => {
+  app.put('/api/numbering/series/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const updated = coreService.updateNumberSeriesConfig({
+      const actor = await resolveActor(req);
+      const updated = await coreService.updateNumberSeriesConfig({
         id: req.params.id,
         prefix: String(req.body.prefix || ''),
         paddingLength: Number(req.body.paddingLength || 6),
@@ -569,9 +591,9 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.post('/api/numbering/allocate', (req, res) => {
+  app.post('/api/numbering/allocate', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       if (
         !actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS) &&
         !actor.permissions.includes(PermissionKey.MANAGE_CASH_BANK) &&
@@ -582,7 +604,7 @@ export function createApiApp(db: Database.Database): express.Express {
           `PERMISSION_DENIED: Role "${actor.role}" lacks permission to allocate document numbers.`
         );
       }
-      const issued = coreService.allocateDocumentNumber({
+      const issued = await coreService.allocateDocumentNumber({
         docType: req.body.docType as DocumentSeriesType,
         financialYear: req.body.financialYear,
         referenceEntityId: String(req.body.referenceEntityId || `REF-${Date.now()}`),
@@ -596,11 +618,11 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.post('/api/numbering/cancel', (req, res) => {
+  app.post('/api/numbering/cancel', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       coreService.requirePermission(actor, PermissionKey.APPROVE_CORRECTIONS);
-      const cancelled = coreService.cancelIssuedDocumentNumber({
+      const cancelled = await coreService.cancelIssuedDocumentNumber({
         formattedNumber: String(req.body.formattedNumber || ''),
         cancelReason: String(req.body.cancelReason || ''),
         actor,
@@ -612,10 +634,10 @@ export function createApiApp(db: Database.Database): express.Express {
   });
 
   // Non-Posting Interest Calculator Endpoint (AT-04)
-  app.post('/api/calculator/interest', (req, res) => {
+  app.post('/api/calculator/interest', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const settings = coreService.getCompanySettings();
+      const actor = await resolveActor(req);
+      const settings = await coreService.getCompanySettings();
       const result = calculateInterest({
         principalPaise: Number(req.body.principalPaise),
         ratePercentage: Number(
@@ -645,11 +667,11 @@ export function createApiApp(db: Database.Database): express.Express {
   });
 
   // Audit Logs
-  app.get('/api/audit-logs', (req, res) => {
+  app.get('/api/audit-logs', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       coreService.requirePermission(actor, PermissionKey.VIEW_REPORTS_AND_AUDIT);
-      const logs = coreService.getAuditLogs({
+      const logs = await coreService.getAuditLogs({
         entityType: req.query.entityType ? String(req.query.entityType) : undefined,
         search: req.query.search ? String(req.query.search) : undefined,
         limit: req.query.limit ? Number(req.query.limit) : 100,
@@ -665,10 +687,10 @@ export function createApiApp(db: Database.Database): express.Express {
   // CHUNK 2 ROUTES: FARMER REGISTRATION, PARTY MASTER & CENTRAL KHATA BOOK
   // ==========================================================================
 
-  app.get('/api/parties', (req, res) => {
+  app.get('/api/parties', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const parties = coreService.listParties({
+      const actor = await resolveActor(req);
+      const parties = await coreService.listParties({
         partyType: req.query.partyType ? String(req.query.partyType) : undefined,
         search: req.query.search ? String(req.query.search) : undefined,
         status: req.query.status ? String(req.query.status) : undefined,
@@ -679,10 +701,10 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.post('/api/parties/check-duplicates', (req, res) => {
+  app.post('/api/parties/check-duplicates', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const warnings = coreService.checkPartyDuplicates({
+      const actor = await resolveActor(req);
+      const warnings = await coreService.checkPartyDuplicates({
         name: String(req.body.name || ''),
         village: String(req.body.village || ''),
         phonePrimary: String(req.body.phonePrimary || ''),
@@ -697,9 +719,9 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.post('/api/parties', (req, res) => {
+  app.post('/api/parties', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       if (
         !actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS) &&
         !actor.permissions.includes(PermissionKey.MANAGE_LOANS) &&
@@ -709,7 +731,7 @@ export function createApiApp(db: Database.Database): express.Express {
           `PERMISSION_DENIED: Role "${actor.role}" lacks permission to register parties.`
         );
       }
-      const result = coreService.registerParty({
+      const result = await coreService.registerParty({
         partyType: req.body.partyType || 'FARMER',
         name: String(req.body.name || ''),
         village: req.body.village ? String(req.body.village) : '',
@@ -749,16 +771,16 @@ export function createApiApp(db: Database.Database): express.Express {
       res.json({
         party: result.party,
         duplicateWarnings: result.duplicateWarnings,
-        parties: coreService.listParties(),
+        parties: await coreService.listParties(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.put('/api/parties/:id', (req, res) => {
+  app.put('/api/parties/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       if (
         !actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS) &&
         !actor.permissions.includes(PermissionKey.MANAGE_LOANS) &&
@@ -768,7 +790,7 @@ export function createApiApp(db: Database.Database): express.Express {
           `PERMISSION_DENIED: Role "${actor.role}" lacks permission to update parties.`
         );
       }
-      const updated = coreService.updateParty({
+      const updated = await coreService.updateParty({
         id: req.params.id,
         name: String(req.body.name || ''),
         village: req.body.village !== undefined ? String(req.body.village) : undefined,
@@ -800,42 +822,42 @@ export function createApiApp(db: Database.Database): express.Express {
         reason: String(req.body.reason || ''),
         actor,
       });
-      res.json({ party: updated, parties: coreService.listParties() });
+      res.json({ party: updated, parties: await coreService.listParties() });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.delete('/api/parties/:id', (req, res) => {
+  app.delete('/api/parties/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const reason = String(req.body.reason || req.query.reason || '');
-      const result = coreService.deleteParty({
+      const result = await coreService.deleteParty({
         id: req.params.id,
         reason: reason || 'Deleted farmer/party via workspace management',
         actor,
       });
-      res.json({ ...result, parties: coreService.listParties() });
+      res.json({ ...result, parties: await coreService.listParties() });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/parties/:id', (req, res) => {
+  app.get('/api/parties/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const unmask = req.query.unmask === 'true';
-      const party = coreService.getPartyById(req.params.id, actor, unmask);
+      const party = await coreService.getPartyById(req.params.id, actor, unmask);
       res.json({ party });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/parties/:id/ledger', (req, res) => {
+  app.get('/api/parties/:id/ledger', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const statement = coreService.getPartyLedgerStatement({
+      const actor = await resolveActor(req);
+      const statement = await coreService.getPartyLedgerStatement({
         partyId: req.params.id,
         fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
         toDate: req.query.toDate ? String(req.query.toDate) : undefined,
@@ -847,10 +869,10 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.get('/api/khata', (req, res) => {
+  app.get('/api/khata', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const khata = coreService.getCompanyKhataBook({
+      const actor = await resolveActor(req);
+      const khata = await coreService.getCompanyKhataBook({
         fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
         toDate: req.query.toDate ? String(req.query.toDate) : undefined,
         sourceType: req.query.sourceType ? String(req.query.sourceType) : undefined,
@@ -863,9 +885,9 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.post('/api/khata/entries', (req, res) => {
+  app.post('/api/khata/entries', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       if (
         !actor.permissions.includes(PermissionKey.APPROVE_CORRECTIONS) &&
         !actor.permissions.includes(PermissionKey.MANAGE_CASH_BANK)
@@ -874,7 +896,7 @@ export function createApiApp(db: Database.Database): express.Express {
           `PERMISSION_DENIED: Role "${actor.role}" lacks permission to post manual journal entries.`
         );
       }
-      const entry = coreService.postJournalEntry({
+      const entry = await coreService.postJournalEntry({
         transactionDate: String(
           req.body.transactionDate || new Date().toISOString().slice(0, 10)
         ),
@@ -889,17 +911,17 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         entry,
-        khata: coreService.getCompanyKhataBook(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/khata/entries/:id/reverse', (req, res) => {
+  app.post('/api/khata/entries/:id/reverse', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const reversalEntry = coreService.reverseJournalEntry({
+      const actor = await resolveActor(req);
+      const reversalEntry = await coreService.reverseJournalEntry({
         entryId: req.params.id,
         reversalDate: String(
           req.body.reversalDate || new Date().toISOString().slice(0, 10)
@@ -909,7 +931,7 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         reversalEntry,
-        khata: coreService.getCompanyKhataBook(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
@@ -920,22 +942,22 @@ export function createApiApp(db: Database.Database): express.Express {
   // CHUNK 3 ROUTES: BANK ACCOUNTS, TRANSFERS, CHEQUES, RECONCILIATION & LOANS
   // ==========================================================================
 
-  app.get('/api/banks', (req, res) => {
+  app.get('/api/banks', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        bankAccounts: coreService.listBankAccounts(),
-        cheques: coreService.listCheques(),
+        bankAccounts: await coreService.listBankAccounts(),
+        cheques: await coreService.listCheques(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/banks', (req, res) => {
+  app.post('/api/banks', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const bankAccount = coreService.createBankAccount({
+      const actor = await resolveActor(req);
+      const bankAccount = await coreService.createBankAccount({
         bankName: String(req.body.bankName || ''),
         branchName: req.body.branchName ? String(req.body.branchName) : '',
         accountLabel: String(req.body.accountLabel || ''),
@@ -949,17 +971,17 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         bankAccount,
-        bankAccounts: coreService.listBankAccounts(),
+        bankAccounts: await coreService.listBankAccounts(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/banks/transfers', (req, res) => {
+  app.post('/api/banks/transfers', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const entry = coreService.recordInternalCashBankTransfer({
+      const actor = await resolveActor(req);
+      const entry = await coreService.recordInternalCashBankTransfer({
         transferType: req.body.transferType,
         transactionDate: String(
           req.body.transactionDate || new Date().toISOString().slice(0, 10)
@@ -976,30 +998,30 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         entry,
-        bankAccounts: coreService.listBankAccounts(),
-        khata: coreService.getCompanyKhataBook(),
+        bankAccounts: await coreService.listBankAccounts(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/cheques', (req, res) => {
+  app.get('/api/cheques', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const bankAccountId = req.query.bankAccountId
         ? String(req.query.bankAccountId)
         : undefined;
-      res.json({ cheques: coreService.listCheques(bankAccountId) });
+      res.json({ cheques: await coreService.listCheques(bankAccountId) });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/cheques', (req, res) => {
+  app.post('/api/cheques', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const cheque = coreService.createCheque({
+      const actor = await resolveActor(req);
+      const cheque = await coreService.createCheque({
         chequeNo: String(req.body.chequeNo || ''),
         chequeDate: String(req.body.chequeDate || new Date().toISOString().slice(0, 10)),
         direction: req.body.direction || 'RECEIVED',
@@ -1012,18 +1034,18 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         cheque,
-        cheques: coreService.listCheques(),
-        bankAccounts: coreService.listBankAccounts(),
+        cheques: await coreService.listCheques(),
+        bankAccounts: await coreService.listBankAccounts(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.put('/api/cheques/:id/status', (req, res) => {
+  app.put('/api/cheques/:id/status', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const cheque = coreService.updateChequeStatus({
+      const actor = await resolveActor(req);
+      const cheque = await coreService.updateChequeStatus({
         chequeId: req.params.id,
         newStatus: req.body.newStatus,
         actionDate: String(req.body.actionDate || new Date().toISOString().slice(0, 10)),
@@ -1032,30 +1054,30 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         cheque,
-        cheques: coreService.listCheques(),
-        bankAccounts: coreService.listBankAccounts(),
-        khata: coreService.getCompanyKhataBook(),
+        cheques: await coreService.listCheques(),
+        bankAccounts: await coreService.listBankAccounts(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/banks/:id/statement-lines', (req, res) => {
+  app.get('/api/banks/:id/statement-lines', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        statementLines: coreService.listBankStatementLines(req.params.id),
+        statementLines: await coreService.listBankStatementLines(req.params.id),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/banks/:id/statement-lines', (req, res) => {
+  app.post('/api/banks/:id/statement-lines', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const statementLines = coreService.addBankStatementLines({
+      const actor = await resolveActor(req);
+      const statementLines = await coreService.addBankStatementLines({
         bankAccountId: req.params.id,
         lines: Array.isArray(req.body.lines) ? req.body.lines : [],
         actor,
@@ -1066,10 +1088,10 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.post('/api/banks/:id/reconcile', (req, res) => {
+  app.post('/api/banks/:id/reconcile', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const reconciliation = coreService.reconcileBankStatement({
+      const actor = await resolveActor(req);
+      const reconciliation = await coreService.reconcileBankStatement({
         bankAccountId: req.params.id,
         actor,
       });
@@ -1079,24 +1101,24 @@ export function createApiApp(db: Database.Database): express.Express {
     }
   });
 
-  app.get('/api/loans', (req, res) => {
+  app.get('/api/loans', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const farmerId = req.query.farmerId ? String(req.query.farmerId) : undefined;
       const asOfDate = req.query.asOfDate ? String(req.query.asOfDate) : undefined;
       res.json({
-        loans: coreService.listLoans(farmerId, asOfDate),
-        loanTransactions: coreService.listLoanTransactions(),
+        loans: await coreService.listLoans(farmerId, asOfDate),
+        loanTransactions: await coreService.listLoanTransactions(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/loans', (req, res) => {
+  app.post('/api/loans', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const loan = coreService.disburseFarmerLoan({
+      const actor = await resolveActor(req);
+      const loan = await coreService.disburseFarmerLoan({
         farmerId: String(req.body.farmerId || ''),
         disbursementDate: String(
           req.body.disbursementDate || new Date().toISOString().slice(0, 10)
@@ -1117,19 +1139,19 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         loan,
-        loans: coreService.listLoans(),
-        loanTransactions: coreService.listLoanTransactions(),
-        khata: coreService.getCompanyKhataBook(),
+        loans: await coreService.listLoans(),
+        loanTransactions: await coreService.listLoanTransactions(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/loans/:id/repayments', (req, res) => {
+  app.post('/api/loans/:id/repayments', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const result = coreService.recordLoanRepayment({
+      const actor = await resolveActor(req);
+      const result = await coreService.recordLoanRepayment({
         loanId: req.params.id,
         repaymentDate: String(
           req.body.repaymentDate || new Date().toISOString().slice(0, 10)
@@ -1154,9 +1176,9 @@ export function createApiApp(db: Database.Database): express.Express {
       res.json({
         loan: result.loan,
         transaction: result.transaction,
-        loans: coreService.listLoans(),
-        loanTransactions: coreService.listLoanTransactions(),
-        khata: coreService.getCompanyKhataBook(),
+        loans: await coreService.listLoans(),
+        loanTransactions: await coreService.listLoanTransactions(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
@@ -1167,33 +1189,33 @@ export function createApiApp(db: Database.Database): express.Express {
   // CHUNK 5: FARMER PATTI SETTLEMENT ENGINE (AT-08) & BUYER-SIDE KHARIDI PATTI
   // ============================================================================
 
-  app.get('/api/pattis/farmer', (req, res) => {
+  app.get('/api/pattis/farmer', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const farmerId = req.query.farmerId ? String(req.query.farmerId) : undefined;
       res.json({
-        farmerPattis: coreService.listFarmerPattis(farmerId),
+        farmerPattis: await coreService.listFarmerPattis(farmerId),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/pattis/farmer/:id', (req, res) => {
+  app.get('/api/pattis/farmer/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        farmerPatti: coreService.getFarmerPattiById(req.params.id),
+        farmerPatti: await coreService.getFarmerPattiById(req.params.id),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/pattis/farmer', (req, res) => {
+  app.post('/api/pattis/farmer', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const farmerPatti = coreService.createFarmerPatti({
+      const actor = await resolveActor(req);
+      const farmerPatti = await coreService.createFarmerPatti({
         pattiDate: req.body.pattiDate ? String(req.body.pattiDate) : undefined,
         farmerId: String(req.body.farmerId || ''),
         ownershipMode: req.body.ownershipMode,
@@ -1240,22 +1262,22 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         farmerPatti,
-        farmerPattis: coreService.listFarmerPattis(),
-        loans: coreService.listLoans(),
-        loanTransactions: coreService.listLoanTransactions(),
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(),
-        khata: coreService.getCompanyKhataBook(),
+        farmerPattis: await coreService.listFarmerPattis(),
+        loans: await coreService.listLoans(),
+        loanTransactions: await coreService.listLoanTransactions(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/pattis/farmer/direct-settlement', (req, res) => {
+  app.post('/api/pattis/farmer/direct-settlement', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const result = coreService.settleFarmerPattisDirect({
+      const actor = await resolveActor(req);
+      const result = await coreService.settleFarmerPattisDirect({
         farmerId: String(req.body.farmerId || ''),
         pattiIds: Array.isArray(req.body.pattiIds) ? req.body.pattiIds.map(String) : [],
         settlementDate: req.body.settlementDate ? String(req.body.settlementDate) : undefined,
@@ -1273,41 +1295,41 @@ export function createApiApp(db: Database.Database): express.Express {
       res.json({
         receipt: result.receipt,
         updatedPattis: result.updatedPattis,
-        farmerPattis: coreService.listFarmerPattis(),
-        khata: coreService.getCompanyKhataBook(),
+        farmerPattis: await coreService.listFarmerPattis(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/pattis/kharidi', (req, res) => {
+  app.get('/api/pattis/kharidi', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const buyerId = req.query.buyerId ? String(req.query.buyerId) : undefined;
       res.json({
-        kharidiPattis: coreService.listKharidiPattis(buyerId),
+        kharidiPattis: await coreService.listKharidiPattis(buyerId),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/pattis/kharidi/:id', (req, res) => {
+  app.get('/api/pattis/kharidi/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        kharidiPatti: coreService.getKharidiPattiById(req.params.id),
+        kharidiPatti: await coreService.getKharidiPattiById(req.params.id),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/pattis/kharidi', (req, res) => {
+  app.post('/api/pattis/kharidi', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const kharidiPatti = coreService.createKharidiPatti({
+      const actor = await resolveActor(req);
+      const kharidiPatti = await coreService.createKharidiPatti({
         invoiceDate: req.body.invoiceDate ? String(req.body.invoiceDate) : undefined,
         buyerId: String(req.body.buyerId || ''),
         ownershipMode: req.body.ownershipMode,
@@ -1346,10 +1368,10 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         kharidiPatti,
-        kharidiPattis: coreService.listKharidiPattis(),
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(),
-        khata: coreService.getCompanyKhataBook(),
+        kharidiPattis: await coreService.listKharidiPattis(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
@@ -1360,33 +1382,33 @@ export function createApiApp(db: Database.Database): express.Express {
   // CHUNK 6: DALALI VIKRI PATTI, DALALI KHARIDI PATTI, CASH/CREDIT BILL & CREDIT NOTES
   // ============================================================================
 
-  app.get('/api/pattis/dalali-vikri', (req, res) => {
+  app.get('/api/pattis/dalali-vikri', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const farmerId = req.query.farmerId ? String(req.query.farmerId) : undefined;
       res.json({
-        dalaliVikriPattis: coreService.listDalaliVikriPattis(farmerId),
+        dalaliVikriPattis: await coreService.listDalaliVikriPattis(farmerId),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/pattis/dalali-vikri/:id', (req, res) => {
+  app.get('/api/pattis/dalali-vikri/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        dalaliVikriPatti: coreService.getDalaliVikriPattiById(req.params.id),
+        dalaliVikriPatti: await coreService.getDalaliVikriPattiById(req.params.id),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/pattis/dalali-vikri', (req, res) => {
+  app.post('/api/pattis/dalali-vikri', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const dalaliVikriPatti = coreService.createDalaliVikriPatti({
+      const actor = await resolveActor(req);
+      const dalaliVikriPatti = await coreService.createDalaliVikriPatti({
         pattiDate: req.body.pattiDate ? String(req.body.pattiDate) : undefined,
         farmerId: String(req.body.farmerId || ''),
         counterpartyBuyerId: req.body.counterpartyBuyerId
@@ -1441,43 +1463,43 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         dalaliVikriPatti,
-        dalaliVikriPattis: coreService.listDalaliVikriPattis(),
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(),
-        khata: coreService.getCompanyKhataBook(),
+        dalaliVikriPattis: await coreService.listDalaliVikriPattis(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/pattis/dalali-kharidi', (req, res) => {
+  app.get('/api/pattis/dalali-kharidi', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const buyerId = req.query.buyerId ? String(req.query.buyerId) : undefined;
       res.json({
-        dalaliKharidiPattis: coreService.listDalaliKharidiPattis(buyerId),
+        dalaliKharidiPattis: await coreService.listDalaliKharidiPattis(buyerId),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/pattis/dalali-kharidi/:id', (req, res) => {
+  app.get('/api/pattis/dalali-kharidi/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        dalaliKharidiPatti: coreService.getDalaliKharidiPattiById(req.params.id),
+        dalaliKharidiPatti: await coreService.getDalaliKharidiPattiById(req.params.id),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/pattis/dalali-kharidi', (req, res) => {
+  app.post('/api/pattis/dalali-kharidi', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const dalaliKharidiPatti = coreService.createDalaliKharidiPatti({
+      const actor = await resolveActor(req);
+      const dalaliKharidiPatti = await coreService.createDalaliKharidiPatti({
         pattiDate: req.body.pattiDate ? String(req.body.pattiDate) : undefined,
         buyerId: String(req.body.buyerId || ''),
         linkedDalaliVikriId: req.body.linkedDalaliVikriId
@@ -1518,43 +1540,43 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         dalaliKharidiPatti,
-        dalaliKharidiPattis: coreService.listDalaliKharidiPattis(),
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(),
-        khata: coreService.getCompanyKhataBook(),
+        dalaliKharidiPattis: await coreService.listDalaliKharidiPattis(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/bills/cash-credit', (req, res) => {
+  app.get('/api/bills/cash-credit', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const buyerId = req.query.buyerId ? String(req.query.buyerId) : undefined;
       res.json({
-        cashCreditBills: coreService.listCashCreditBills(buyerId),
+        cashCreditBills: await coreService.listCashCreditBills(buyerId),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/bills/cash-credit/:id', (req, res) => {
+  app.get('/api/bills/cash-credit/:id', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        cashCreditBill: coreService.getCashCreditBillById(req.params.id),
+        cashCreditBill: await coreService.getCashCreditBillById(req.params.id),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/bills/cash-credit', (req, res) => {
+  app.post('/api/bills/cash-credit', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const cashCreditBill = coreService.createCashCreditBill({
+      const actor = await resolveActor(req);
+      const cashCreditBill = await coreService.createCashCreditBill({
         billDate: req.body.billDate ? String(req.body.billDate) : undefined,
         billKind: req.body.billKind,
         buyerId: String(req.body.buyerId || ''),
@@ -1592,20 +1614,20 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         cashCreditBill,
-        cashCreditBills: coreService.listCashCreditBills(),
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(),
-        khata: coreService.getCompanyKhataBook(),
+        cashCreditBills: await coreService.listCashCreditBills(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/bills/cash-credit/:id/reverse', (req, res) => {
+  app.post('/api/bills/cash-credit/:id/reverse', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const cashCreditBill = coreService.reverseCashCreditBill({
+      const actor = await resolveActor(req);
+      const cashCreditBill = await coreService.reverseCashCreditBill({
         billId: req.params.id,
         reversalDate: req.body.reversalDate ? String(req.body.reversalDate) : undefined,
         reason: String(req.body.reason || ''),
@@ -1614,10 +1636,10 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         cashCreditBill,
-        cashCreditBills: coreService.listCashCreditBills(),
-        stockStatuses: coreService.listCommodityStockStatus(),
-        stockMovements: coreService.listStockMovements(),
-        khata: coreService.getCompanyKhataBook(),
+        cashCreditBills: await coreService.listCashCreditBills(),
+        stockStatuses: await coreService.listCommodityStockStatus(),
+        stockMovements: await coreService.listStockMovements(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
@@ -1628,22 +1650,22 @@ export function createApiApp(db: Database.Database): express.Express {
   // CHUNK 7 ROUTES: BUYER COLLECTION BOOK, EXPENSES/COMMITMENTS & GST REGISTERS
   // ============================================================================
 
-  app.get('/api/collections', (req, res) => {
+  app.get('/api/collections', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const buyerId = req.query.buyerId ? String(req.query.buyerId) : undefined;
       res.json({
-        buyerCollections: coreService.listBuyerCollections(buyerId),
+        buyerCollections: await coreService.listBuyerCollections(buyerId),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/collections', (req, res) => {
+  app.post('/api/collections', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const collection = coreService.recordBuyerCollection({
+      const actor = await resolveActor(req);
+      const collection = await coreService.recordBuyerCollection({
         receiptDate: req.body.receiptDate ? String(req.body.receiptDate) : undefined,
         buyerId: String(req.body.buyerId || ''),
         targetBillType: req.body.targetBillType,
@@ -1663,32 +1685,32 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         collection,
-        buyerCollections: coreService.listBuyerCollections(),
-        cashCreditBills: coreService.listCashCreditBills(),
-        kharidiPattis: coreService.listKharidiPattis(),
-        dalaliKharidiPattis: coreService.listDalaliKharidiPattis(),
-        khata: coreService.getCompanyKhataBook(),
+        buyerCollections: await coreService.listBuyerCollections(),
+        cashCreditBills: await coreService.listCashCreditBills(),
+        kharidiPattis: await coreService.listKharidiPattis(),
+        dalaliKharidiPattis: await coreService.listDalaliKharidiPattis(),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/expenses', (req, res) => {
+  app.get('/api/expenses', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        expensesCommitments: coreService.listExpensesAndCommitments(actor),
+        expensesCommitments: await coreService.listExpensesAndCommitments(actor),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/expenses', (req, res) => {
+  app.post('/api/expenses', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const voucher = coreService.recordExpenseOrCommitment({
+      const actor = await resolveActor(req);
+      const voucher = await coreService.recordExpenseOrCommitment({
         voucherDate: req.body.voucherDate ? String(req.body.voucherDate) : undefined,
         category: req.body.category || 'OPERATING_EXPENSE',
         accountingClassification: req.body.accountingClassification,
@@ -1711,20 +1733,20 @@ export function createApiApp(db: Database.Database): express.Express {
 
       res.json({
         voucher,
-        expensesCommitments: coreService.listExpensesAndCommitments(actor),
-        khata: coreService.getCompanyKhataBook(),
+        expensesCommitments: await coreService.listExpensesAndCommitments(actor),
+        khata: await coreService.getCompanyKhataBook(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/registers/gst', (req, res) => {
+  app.get('/api/registers/gst', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       coreService.requirePermission(actor, PermissionKey.VIEW_REPORTS_AND_AUDIT);
       res.json({
-        gstRegisters: coreService.getGstSalesPurchaseRegisters({
+        gstRegisters: await coreService.getGstSalesPurchaseRegisters({
           fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
           toDate: req.query.toDate ? String(req.query.toDate) : undefined,
         }),
@@ -1738,25 +1760,25 @@ export function createApiApp(db: Database.Database): express.Express {
   // CHUNK 8 ROUTES: DAY-END CLOSE, VALIDATION ENGINE & SMS OUTBOX SIMULATOR
   // ============================================================================
 
-  app.get('/api/day-close', (req, res) => {
+  app.get('/api/day-close', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const businessDate = req.query.businessDate
         ? String(req.query.businessDate)
         : undefined;
       res.json({
-        dayCloseStatus: coreService.getDayCloseStatus(businessDate),
-        dayCloses: coreService.listDayCloses(),
+        dayCloseStatus: await coreService.getDayCloseStatus(businessDate),
+        dayCloses: await coreService.listDayCloses(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/day-close', (req, res) => {
+  app.post('/api/day-close', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const dayCloseStatus = coreService.closeBusinessDay({
+      const actor = await resolveActor(req);
+      const dayCloseStatus = await coreService.closeBusinessDay({
         businessDate: req.body.businessDate ? String(req.body.businessDate) : undefined,
         physicalCashCountedPaise:
           req.body.physicalCashCountedPaise !== undefined
@@ -1767,55 +1789,55 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         dayCloseStatus,
-        dayCloses: coreService.listDayCloses(),
+        dayCloses: await coreService.listDayCloses(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/day-close/reopen', (req, res) => {
+  app.post('/api/day-close/reopen', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const dayCloseStatus = coreService.reopenBusinessDay({
+      const actor = await resolveActor(req);
+      const dayCloseStatus = await coreService.reopenBusinessDay({
         businessDate: String(req.body.businessDate || ''),
         reopenReason: String(req.body.reopenReason || ''),
         actor,
       });
       res.json({
         dayCloseStatus,
-        dayCloses: coreService.listDayCloses(),
+        dayCloses: await coreService.listDayCloses(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/validation/issues', (req, res) => {
+  app.get('/api/validation/issues', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        validationIssues: coreService.getValidationIssues(),
+        validationIssues: await coreService.getValidationIssues(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.get('/api/sms', (req, res) => {
+  app.get('/api/sms', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       res.json({
-        smsOutbox: coreService.listSmsOutbox(),
+        smsOutbox: await coreService.listSmsOutbox(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/sms/send', (req, res) => {
+  app.post('/api/sms/send', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       if (
         !actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS) &&
         !actor.permissions.includes(PermissionKey.MANAGE_CASH_BANK) &&
@@ -1826,7 +1848,7 @@ export function createApiApp(db: Database.Database): express.Express {
           `PERMISSION_DENIED: Role "${actor.role}" lacks permission to send SMS.`
         );
       }
-      const sms = coreService.sendOrQueueSmsNotification({
+      const sms = await coreService.sendOrQueueSmsNotification({
         idempotencyKey: req.body.idempotencyKey ? String(req.body.idempotencyKey) : undefined,
         eventType: req.body.eventType || 'CUSTOM',
         recipientPhone: String(req.body.recipientPhone || ''),
@@ -1839,16 +1861,16 @@ export function createApiApp(db: Database.Database): express.Express {
       });
       res.json({
         sms,
-        smsOutbox: coreService.listSmsOutbox(),
+        smsOutbox: await coreService.listSmsOutbox(),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/sms/:id/retry', (req, res) => {
+  app.post('/api/sms/:id/retry', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       if (
         !actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS) &&
         !actor.permissions.includes(PermissionKey.MANAGE_CASH_BANK) &&
@@ -1859,13 +1881,13 @@ export function createApiApp(db: Database.Database): express.Express {
           `PERMISSION_DENIED: Role "${actor.role}" lacks permission to retry SMS.`
         );
       }
-      const sms = coreService.retrySmsNotification({
+      const sms = await coreService.retrySmsNotification({
         smsId: req.params.id,
         actor,
       });
       res.json({
         sms,
-        smsOutbox: coreService.listSmsOutbox(),
+        smsOutbox: await coreService.listSmsOutbox(),
       });
     } catch (err) {
       handleError(res, err);
@@ -1876,32 +1898,32 @@ export function createApiApp(db: Database.Database): express.Express {
   // CHUNK 9 ROUTES: COMPREHENSIVE FINANCIAL REPORTS & BACKUP/RESTORE VERIFIER
   // ============================================================================
 
-  app.get('/api/reports/financials', (req, res) => {
+  app.get('/api/reports/financials', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       coreService.requirePermission(actor, PermissionKey.VIEW_REPORTS_AND_AUDIT);
       const asOfDate = req.query.asOfDate ? String(req.query.asOfDate) : undefined;
       res.json({
-        financialReport: coreService.getComprehensiveFinancialReport(asOfDate),
+        financialReport: await coreService.getComprehensiveFinancialReport(asOfDate),
       });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/system/backup', (req, res) => {
+  app.post('/api/system/backup', async (req, res) => {
     try {
-      const actor = resolveActor(req);
-      const snapshot = coreService.createSystemBackupSnapshot(actor);
+      const actor = await resolveActor(req);
+      const snapshot = await coreService.createSystemBackupSnapshot(actor);
       res.json({ snapshot });
     } catch (err) {
       handleError(res, err);
     }
   });
 
-  app.post('/api/system/verify-backup', (req, res) => {
+  app.post('/api/system/verify-backup', async (req, res) => {
     try {
-      const actor = resolveActor(req);
+      const actor = await resolveActor(req);
       const verification = coreService.verifyBackupSnapshotIntegrity({
         snapshot: req.body.snapshot,
         actor,

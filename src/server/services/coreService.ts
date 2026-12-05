@@ -1,5 +1,6 @@
 import crypto from 'crypto';
-import type Database from 'better-sqlite3';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { DbQueryExecutor } from '../db';
 import {
   AccountRecord,
   AccountSubType,
@@ -125,9 +126,15 @@ export function redactSensitiveForAudit(
 }
 
 export class CorePlatformService {
-  constructor(private db: Database.Database) {}
+  private readonly txStorage = new AsyncLocalStorage<DbQueryExecutor>();
 
-  public recordAuditLog(params: {
+  constructor(private db: DbQueryExecutor) {}
+
+  private get execDb(): DbQueryExecutor {
+    return this.txStorage.getStore() ?? this.db;
+  }
+
+  public async recordAuditLog(params: {
     entityType: string;
     entityId: string;
     action: string;
@@ -136,22 +143,17 @@ export class CorePlatformService {
     reason: string;
     approvedBy?: string | null;
     actor: UserProfile;
-  }): AuditLogEntry {
+  }): Promise<AuditLogEntry> {
     const id = `AUD-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const createdAt = new Date().toISOString();
     const safeBefore = redactSensitiveForAudit(params.beforeData ?? null);
     const safeAfter = redactSensitiveForAudit(params.afterData ?? null);
 
-    this.db
-      .prepare(
-        `
+    (await this.execDb.run(`
       INSERT INTO audit_logs (
         id, entity_type, entity_id, action, before_json, after_json, reason, approved_by, user_id, user_name, user_role, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `
-      )
-      .run(
-        id,
+    `, id,
         params.entityType,
         params.entityId,
         params.action,
@@ -162,8 +164,7 @@ export class CorePlatformService {
         params.actor.id,
         params.actor.fullName,
         params.actor.role,
-        createdAt
-      );
+        createdAt));
 
     return {
       id,
@@ -181,7 +182,7 @@ export class CorePlatformService {
     };
   }
 
-  public getAuditLogs(filters?: { entityType?: string; search?: string; limit?: number; actor?: UserProfile }): AuditLogEntry[] {
+  public async getAuditLogs(filters?: { entityType?: string; search?: string; limit?: number; actor?: UserProfile }): Promise<AuditLogEntry[]> {
     let sql = `SELECT * FROM audit_logs WHERE 1=1`;
     const params: unknown[] = [];
     if (filters?.entityType && filters.entityType !== 'ALL') {
@@ -202,7 +203,7 @@ export class CorePlatformService {
         filters.actor.role === UserRole.ACCOUNTANT ||
         filters.actor.permissions.includes(PermissionKey.VIEW_SENSITIVE_KYC));
 
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all(sql, ...params)) as Array<Record<string, unknown>>;
     return rows.map((r) => {
       const entityType = String(r.entity_type);
       let afterData = r.after_json ? JSON.parse(String(r.after_json)) : null;
@@ -235,43 +236,39 @@ export class CorePlatformService {
     });
   }
 
-  public listUsers(): UserProfile[] {
-    const rows = this.db
-      .prepare('SELECT * FROM users ORDER BY created_at ASC')
-      .all() as Array<Record<string, unknown>>;
+  public async listUsers(): Promise<UserProfile[]> {
+    const rows = (await this.execDb.all('SELECT * FROM users ORDER BY created_at ASC')) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapUserRow(r));
   }
 
-  public getUserById(userId: string): UserProfile | null {
-    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+  public async getUserById(userId: string): Promise<UserProfile | null> {
+    const row = (await this.execDb.get('SELECT * FROM users WHERE id = ?', userId)) as
       | Record<string, unknown>
       | undefined;
     return row ? this.mapUserRow(row) : null;
   }
 
-  public authenticateUser(username: string, passwordPlain: string): UserProfile | null {
-    const row = this.db
-      .prepare('SELECT * FROM users WHERE username = ? AND status = ?')
-      .get(username, 'ACTIVE') as Record<string, unknown> | undefined;
+  public async authenticateUser(username: string, passwordPlain: string): Promise<UserProfile | null> {
+    const row = (await this.execDb.get('SELECT * FROM users WHERE username = ? AND status = ?', username, 'ACTIVE')) as Record<string, unknown> | undefined;
     if (!row) return null;
     if (!verifyPassword(passwordPlain, String(row.password_hash))) {
       return null;
     }
     const now = new Date().toISOString();
-    this.db.prepare('UPDATE users SET last_login_at = ? WHERE id = ?').run(now, row.id);
+    (await this.execDb.run('UPDATE users SET last_login_at = ? WHERE id = ?', now, row.id));
     const user = this.mapUserRow({ ...row, last_login_at: now });
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'AUTH',
       entityId: user.id,
       action: 'USER_LOGIN',
       afterData: { username: user.username, role: user.role },
       reason: 'Authenticated session start',
       actor: user,
-    });
+    }));
     return user;
   }
 
-  public createUser(params: {
+  public async createUser(params: {
     id?: string;
     username: string;
     passwordPlain: string;
@@ -280,16 +277,14 @@ export class CorePlatformService {
     permissions?: PermissionKey[];
     canViewSensitiveKyc?: boolean;
     actor: UserProfile;
-  }): UserProfile {
+  }): Promise<UserProfile> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_USERS);
     const username = params.username.trim().toLowerCase();
     if (!username || !params.fullName.trim() || !params.passwordPlain) {
       throw new Error('Username, full name, and password are required to create a user.');
     }
 
-    const existing = this.db
-      .prepare('SELECT id FROM users WHERE username = ?')
-      .get(username) as Record<string, unknown> | undefined;
+    const existing = (await this.execDb.get('SELECT id FROM users WHERE username = ?', username)) as Record<string, unknown> | undefined;
     if (existing) {
       throw new Error(`Username "${username}" already exists.`);
     }
@@ -301,28 +296,22 @@ export class CorePlatformService {
       (params.role === UserRole.OWNER || params.role === UserRole.ACCOUNTANT);
     const nowIso = new Date().toISOString();
 
-    this.db
-      .prepare(
-        `
+    (await this.execDb.run(`
       INSERT INTO users (
         id, username, password_hash, full_name, role, permissions_json,
         can_view_sensitive_kyc, status, last_login_at, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, ?)
-    `
-      )
-      .run(
-        id,
+    `, id,
         username,
         hashPassword(params.passwordPlain),
         params.fullName.trim(),
         params.role,
         JSON.stringify(permissions),
         canViewSensitiveKyc ? 1 : 0,
-        nowIso
-      );
+        nowIso));
 
-    const created = this.getUserById(id)!;
-    this.recordAuditLog({
+    const created = (await this.getUserById(id))!;
+    (await this.recordAuditLog({
       entityType: 'USER_ACCOUNT',
       entityId: created.id,
       action: 'CREATE_USER',
@@ -335,26 +324,27 @@ export class CorePlatformService {
       reason: `Created staff user account ${created.fullName} (${created.role})`,
       approvedBy: params.actor.fullName,
       actor: params.actor,
-    });
+    }));
 
     return created;
   }
 
-  public listMigrations(): Array<{
-    id: string;
-    name: string;
-    migrationId: string;
-    migrationName: string;
-    appliedAt: string;
-    summary: Record<string, unknown> | null;
-  }> {
-    const tableExists = this.db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'")
-      .get();
+  public async listMigrations(): Promise<
+    Array<{
+      id: string;
+      name: string;
+      migrationId: string;
+      migrationName: string;
+      appliedAt: string;
+      summary: Record<string, unknown> | null;
+    }>
+  > {
+    const tableExists =
+      this.execDb.dialect === 'postgres'
+        ? await this.execDb.get("SELECT to_regclass('public.schema_migrations') as t").then((r) => Boolean(r?.t))
+        : await this.execDb.get("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_migrations'");
     if (!tableExists) return [];
-    const rows = this.db
-      .prepare('SELECT * FROM schema_migrations ORDER BY applied_at DESC')
-      .all() as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all('SELECT * FROM schema_migrations ORDER BY applied_at DESC')) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),
       name: String(r.name),
@@ -365,35 +355,29 @@ export class CorePlatformService {
     }));
   }
 
-  public updateUserPermissions(params: {
+  public async updateUserPermissions(params: {
     targetUserId: string;
     permissions: PermissionKey[];
     canViewSensitiveKyc: boolean;
     reason: string;
     actor: UserProfile;
-  }): UserProfile {
+  }): Promise<UserProfile> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_USERS);
     if (!params.reason || params.reason.trim().length < 3) {
       throw new Error('An audit reason is required to modify user permissions.');
     }
 
-    const before = this.getUserById(params.targetUserId);
+    const before = (await this.getUserById(params.targetUserId));
     if (!before) {
       throw new Error(`User not found: ${params.targetUserId}`);
     }
 
-    this.db
-      .prepare(
-        `UPDATE users SET permissions_json = ?, can_view_sensitive_kyc = ? WHERE id = ?`
-      )
-      .run(
-        JSON.stringify(params.permissions),
+    (await this.execDb.run(`UPDATE users SET permissions_json = ?, can_view_sensitive_kyc = ? WHERE id = ?`, JSON.stringify(params.permissions),
         params.canViewSensitiveKyc ? 1 : 0,
-        params.targetUserId
-      );
+        params.targetUserId));
 
-    const updated = this.getUserById(params.targetUserId)!;
-    this.recordAuditLog({
+    const updated = (await this.getUserById(params.targetUserId))!;
+    (await this.recordAuditLog({
       entityType: 'USER_PERMISSIONS',
       entityId: updated.id,
       action: 'UPDATE_PERMISSIONS',
@@ -408,17 +392,17 @@ export class CorePlatformService {
       reason: params.reason.trim(),
       approvedBy: params.actor.fullName,
       actor: params.actor,
-    });
+    }));
 
     return updated;
   }
 
-  public changeUserPassword(params: {
+  public async changeUserPassword(params: {
     targetUserId: string;
     currentPasswordPlain?: string;
     newPasswordPlain: string;
     actor: UserProfile;
-  }): { success: boolean; message: string } {
+  }): Promise<{ success: boolean; message: string }> {
     const isSelf = params.actor.id === params.targetUserId;
     const isOwner = params.actor.role === UserRole.OWNER;
 
@@ -430,9 +414,7 @@ export class CorePlatformService {
       throw new Error('New password must be at least 6 characters long.');
     }
 
-    const userRow = this.db
-      .prepare('SELECT id, password_hash, username, full_name FROM users WHERE id = ?')
-      .get(params.targetUserId) as Record<string, unknown> | undefined;
+    const userRow = (await this.execDb.get('SELECT id, password_hash, username, full_name FROM users WHERE id = ?', params.targetUserId)) as Record<string, unknown> | undefined;
 
     if (!userRow) {
       throw new Error(`User not found: ${params.targetUserId}`);
@@ -446,16 +428,16 @@ export class CorePlatformService {
     }
 
     const newHash = hashPassword(params.newPasswordPlain);
-    this.db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(newHash, params.targetUserId);
+    (await this.execDb.run('UPDATE users SET password_hash = ? WHERE id = ?', newHash, params.targetUserId));
 
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'USER_ACCOUNT',
       entityId: String(userRow.id),
       action: 'CHANGE_PASSWORD',
       reason: `Password changed for ${String(userRow.username)} by ${params.actor.fullName}`,
       approvedBy: params.actor.fullName,
       actor: params.actor,
-    });
+    }));
 
     return { success: true, message: 'Password updated successfully.' };
   }
@@ -472,8 +454,8 @@ export class CorePlatformService {
     }
   }
 
-  public getCompanySettings(): CompanySettings {
-    const row = this.db.prepare('SELECT * FROM company_settings WHERE id = 1').get() as Record<
+  public async getCompanySettings(): Promise<CompanySettings> {
+    const row = (await this.execDb.get('SELECT * FROM company_settings WHERE id = 1')) as Record<
       string,
       unknown
     >;
@@ -513,14 +495,14 @@ export class CorePlatformService {
     };
   }
 
-  public updateCompanySettings(params: {
+  public async updateCompanySettings(params: {
     updates: Partial<
       Omit<CompanySettings, 'id' | 'version' | 'updatedBy' | 'updatedAt'>
     >;
     expectedVersion: number;
     reason: string;
     actor: UserProfile;
-  }): CompanySettings {
+  }): Promise<CompanySettings> {
     // Check permission: rate/policy changes require MANAGE_RATES_AND_POLICIES or MANAGE_SETTINGS
     const policyKeys = new Set(['interestPolicy', 'commissionHamaliPolicy', 'statutoryChargePolicy', 'roundingMode']);
     const updateKeys = Object.keys(params.updates).filter(
@@ -540,8 +522,9 @@ export class CorePlatformService {
       throw new Error('A clear audit reason is mandatory when updating settings or rate policies.');
     }
 
-    const tx = this.db.transaction(() => {
-      const current = this.getCompanySettings();
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const current = (await this.getCompanySettings());
       if (current.version !== params.expectedVersion) {
         throw new Error(
           `VERSION_CONFLICT: Settings were modified by another user (expected v${params.expectedVersion}, found v${current.version}). Refresh and retry.`
@@ -574,9 +557,7 @@ export class CorePlatformService {
         updatedAt: nowIso,
       };
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         UPDATE company_settings SET
           legal_name = ?, subtitle_en = ?, subtitle_kn = ?, address = ?, village_city = ?,
           state_name = ?, pincode = ?, phone_primary = ?, phone_secondary = ?, gstin = ?, pan = ?,
@@ -584,10 +565,7 @@ export class CorePlatformService {
           stock_valuation_method = ?, interest_policy_json = ?, commission_hamali_policy_json = ?,
           custom_labels_json = ?, approval_thresholds_json = ?, version = ?, updated_by = ?, updated_at = ?
         WHERE id = 1 AND version = ?
-      `
-        )
-        .run(
-          merged.legalName,
+      `, merged.legalName,
           merged.subtitleEn,
           merged.subtitleKn,
           merged.address,
@@ -610,19 +588,13 @@ export class CorePlatformService {
           nextVersion,
           merged.updatedBy,
           nowIso,
-          params.expectedVersion
-        );
+          params.expectedVersion));
 
       // Save dated policy version snapshot for reproducible historical calculations (SRS Sec 5.2)
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO policy_versions (id, version_no, effective_from, settings_snapshot_json, change_reason, changed_by, created_at)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          `PV-${String(nextVersion).padStart(4, '0')}`,
+      `, `PV-${String(nextVersion).padStart(4, '0')}`,
           nextVersion,
           nowIso.slice(0, 10),
           JSON.stringify({
@@ -633,10 +605,9 @@ export class CorePlatformService {
           }),
           params.reason.trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'COMPANY_SETTINGS',
         entityId: 'SGT-SETTINGS-1',
         action: hasPolicyUpdate ? 'UPDATE_RATE_OR_ACCOUNTING_POLICY' : 'UPDATE_COMPANY_PROFILE',
@@ -645,18 +616,15 @@ export class CorePlatformService {
         reason: params.reason.trim(),
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
       return merged;
-    });
-
-    return tx();
+    })
+    );
   }
 
-  public getPolicyVersions() {
-    const rows = this.db
-      .prepare('SELECT * FROM policy_versions ORDER BY version_no DESC')
-      .all() as Array<Record<string, unknown>>;
+  public async getPolicyVersions() {
+    const rows = (await this.execDb.all('SELECT * FROM policy_versions ORDER BY version_no DESC')) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),
       versionNo: Number(r.version_no),
@@ -668,30 +636,26 @@ export class CorePlatformService {
     }));
   }
 
-  public listNumberSeries(financialYear?: string): NumberSeriesRecord[] {
-    const fy = financialYear ?? this.getCompanySettings().currentFinancialYear;
-    const rows = this.db
-      .prepare('SELECT * FROM number_series WHERE financial_year = ? ORDER BY doc_type ASC')
-      .all(fy) as Array<Record<string, unknown>>;
+  public async listNumberSeries(financialYear?: string): Promise<NumberSeriesRecord[]> {
+    const fy = financialYear ?? (await this.getCompanySettings()).currentFinancialYear;
+    const rows = (await this.execDb.all('SELECT * FROM number_series WHERE financial_year = ? ORDER BY doc_type ASC', fy)) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapSeriesRow(r));
   }
 
-  public updateNumberSeriesConfig(params: {
+  public async updateNumberSeriesConfig(params: {
     id: string;
     prefix: string;
     paddingLength: number;
     includeFyInNumber: boolean;
     reason: string;
     actor: UserProfile;
-  }): NumberSeriesRecord {
+  }): Promise<NumberSeriesRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_SETTINGS);
     if (!params.reason || params.reason.trim().length < 3) {
       throw new Error('Audit reason is required to modify document numbering series.');
     }
 
-    const existing = this.db
-      .prepare('SELECT * FROM number_series WHERE id = ?')
-      .get(params.id) as Record<string, unknown> | undefined;
+    const existing = (await this.execDb.get('SELECT * FROM number_series WHERE id = ?', params.id)) as Record<string, unknown> | undefined;
     if (!existing) {
       throw new Error(`Number series not found: ${params.id}`);
     }
@@ -699,28 +663,20 @@ export class CorePlatformService {
     const beforeMapped = this.mapSeriesRow(existing);
     const nowIso = new Date().toISOString();
 
-    this.db
-      .prepare(
-        `
+    (await this.execDb.run(`
       UPDATE number_series
       SET prefix = ?, padding_length = ?, include_fy_in_number = ?, updated_at = ?
       WHERE id = ?
-    `
-      )
-      .run(
-        params.prefix.trim(),
+    `, params.prefix.trim(),
         Math.max(3, Math.min(10, params.paddingLength)),
         params.includeFyInNumber ? 1 : 0,
         nowIso,
-        params.id
-      );
+        params.id));
 
-    const afterRow = this.db
-      .prepare('SELECT * FROM number_series WHERE id = ?')
-      .get(params.id) as Record<string, unknown>;
+    const afterRow = (await this.execDb.get('SELECT * FROM number_series WHERE id = ?', params.id)) as Record<string, unknown>;
     const afterMapped = this.mapSeriesRow(afterRow);
 
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'NUMBER_SERIES',
       entityId: params.id,
       action: 'UPDATE_NUMBER_SERIES',
@@ -729,7 +685,7 @@ export class CorePlatformService {
       reason: params.reason.trim(),
       approvedBy: params.actor.fullName,
       actor: params.actor,
-    });
+    }));
 
     return afterMapped;
   }
@@ -739,28 +695,25 @@ export class CorePlatformService {
    * Enforces idempotency so a retried request with the same idempotencyKey returns the existing number
    * without incrementing twice. Never reuses cancelled numbers (SRS Sec 3).
    */
-  public allocateDocumentNumber(params: {
+  public async allocateDocumentNumber(params: {
     docType: DocumentSeriesType;
     financialYear?: string;
     referenceEntityId: string;
     transactionDate: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): IssuedDocumentNumber {
-    const tx = this.db.transaction(() => {
+  }): Promise<IssuedDocumentNumber> {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       if (params.idempotencyKey) {
-        const existingIssued = this.db
-          .prepare('SELECT * FROM issued_numbers_log WHERE idempotency_key = ?')
-          .get(params.idempotencyKey) as Record<string, unknown> | undefined;
+        const existingIssued = (await this.execDb.get('SELECT * FROM issued_numbers_log WHERE idempotency_key = ?', params.idempotencyKey)) as Record<string, unknown> | undefined;
         if (existingIssued) {
           return this.mapIssuedNumberRow(existingIssued);
         }
       }
 
-      const fy = params.financialYear ?? this.getCompanySettings().currentFinancialYear;
-      const seriesRow = this.db
-        .prepare('SELECT * FROM number_series WHERE doc_type = ? AND financial_year = ?')
-        .get(params.docType, fy) as Record<string, unknown> | undefined;
+      const fy = params.financialYear ?? (await this.getCompanySettings()).currentFinancialYear;
+      const seriesRow = (await this.execDb.get('SELECT * FROM number_series WHERE doc_type = ? AND financial_year = ?', params.docType, fy)) as Record<string, unknown> | undefined;
 
       if (!seriesRow) {
         throw new Error(`Number series not configured for ${params.docType} in FY ${fy}`);
@@ -774,22 +727,15 @@ export class CorePlatformService {
       const formattedNumber = this.formatDocNumber(prefix, fy, nextSeq, padding, includeFy);
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare('UPDATE number_series SET current_sequence = ?, updated_at = ? WHERE id = ?')
-        .run(nextSeq, nowIso, seriesRow.id);
+      (await this.execDb.run('UPDATE number_series SET current_sequence = ?, updated_at = ? WHERE id = ?', nextSeq, nowIso, seriesRow.id));
 
       const logId = `NUM-${params.docType}-${fy}-${String(nextSeq).padStart(padding, '0')}`;
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO issued_numbers_log (
           id, doc_type, financial_year, sequence_number, formatted_number, reference_entity_id,
           idempotency_key, transaction_date, status, issued_by, issued_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
-      `
-        )
-        .run(
-          logId,
+      `, logId,
           params.docType,
           fy,
           nextSeq,
@@ -798,35 +744,30 @@ export class CorePlatformService {
           params.idempotencyKey ?? null,
           params.transactionDate,
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
-      const inserted = this.db
-        .prepare('SELECT * FROM issued_numbers_log WHERE id = ?')
-        .get(logId) as Record<string, unknown>;
+      const inserted = (await this.execDb.get('SELECT * FROM issued_numbers_log WHERE id = ?', logId)) as Record<string, unknown>;
       return this.mapIssuedNumberRow(inserted);
-    });
-
-    return tx();
+    })
+    );
   }
 
   /**
    * Cancels an issued document number while preserving its record and reason.
    * Cancelled numbers are NEVER recycled or decremented back into the sequence (SRS Sec 3).
    */
-  public cancelIssuedDocumentNumber(params: {
+  public async cancelIssuedDocumentNumber(params: {
     formattedNumber: string;
     cancelReason: string;
     actor: UserProfile;
-  }): IssuedDocumentNumber {
+  }): Promise<IssuedDocumentNumber> {
     if (!params.cancelReason || params.cancelReason.trim().length < 3) {
       throw new Error('Cancellation reason is required.');
     }
 
-    const tx = this.db.transaction(() => {
-      const existing = this.db
-        .prepare('SELECT * FROM issued_numbers_log WHERE formatted_number = ?')
-        .get(params.formattedNumber) as Record<string, unknown> | undefined;
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const existing = (await this.execDb.get('SELECT * FROM issued_numbers_log WHERE formatted_number = ?', params.formattedNumber)) as Record<string, unknown> | undefined;
 
       if (!existing) {
         throw new Error(`Issued document number not found: ${params.formattedNumber}`);
@@ -836,27 +777,19 @@ export class CorePlatformService {
       }
 
       const nowIso = new Date().toISOString();
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         UPDATE issued_numbers_log
         SET status = 'CANCELLED', cancel_reason = ?, cancelled_by = ?, cancelled_at = ?
         WHERE formatted_number = ?
-      `
-        )
-        .run(
-          params.cancelReason.trim(),
+      `, params.cancelReason.trim(),
           params.actor.fullName,
           nowIso,
-          params.formattedNumber
-        );
+          params.formattedNumber));
 
-      const updated = this.db
-        .prepare('SELECT * FROM issued_numbers_log WHERE formatted_number = ?')
-        .get(params.formattedNumber) as Record<string, unknown>;
+      const updated = (await this.execDb.get('SELECT * FROM issued_numbers_log WHERE formatted_number = ?', params.formattedNumber)) as Record<string, unknown>;
       const mapped = this.mapIssuedNumberRow(updated);
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'ISSUED_DOCUMENT_NUMBER',
         entityId: mapped.formattedNumber,
         action: 'CANCEL_DOCUMENT_NUMBER',
@@ -865,15 +798,14 @@ export class CorePlatformService {
         reason: params.cancelReason.trim(),
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
       return mapped;
-    });
-
-    return tx();
+    })
+    );
   }
 
-  public listIssuedNumbers(docType?: DocumentSeriesType): IssuedDocumentNumber[] {
+  public async listIssuedNumbers(docType?: DocumentSeriesType): Promise<IssuedDocumentNumber[]> {
     let sql = `SELECT * FROM issued_numbers_log`;
     const params: unknown[] = [];
     if (docType) {
@@ -881,7 +813,7 @@ export class CorePlatformService {
       params.push(docType);
     }
     sql += ` ORDER BY issued_at DESC, sequence_number DESC LIMIT 100`;
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all(sql, ...params)) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapIssuedNumberRow(r));
   }
 
@@ -889,7 +821,7 @@ export class CorePlatformService {
    * Formats sensitive Farmer KYC records according to actor's role/permissions (SRS Sec 2.2, 4.1, 18.1).
    * Accepts dynamic input fields instead of hardcoded person data.
    */
-  public getRoleFilteredKycSample(
+  public async getRoleFilteredKycSample(
     actor: UserProfile,
     revealUnmasked = false,
     input?: {
@@ -925,14 +857,14 @@ export class CorePlatformService {
           `PERMISSION_DENIED: Role "${actor.role}" is not permitted to unmask sensitive farmer bank or identity documents.`
         );
       }
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'FARMER_SENSITIVE_KYC',
         entityId: record.farmerId,
         action: 'UNMASK_SENSITIVE_DATA',
         afterData: { farmerId: record.farmerId, viewedByRole: actor.role },
         reason: 'Authorized inspection of unmasked farmer bank and identity details',
         actor,
-      });
+      }));
       return {
         ...record,
         bankAccountNo: record.bankAccountNo || '—',
@@ -958,11 +890,9 @@ export class CorePlatformService {
    * Formula: Closing stock quantity = Opening stock + Goods In − Goods Out ± approved adjustments.
    * Tracks bags and weight separately and isolates SGT-owned stock from Dalali agency goods.
    */
-  public listCommodityStockStatus(asOfDate?: string): CommodityStockStatus[] {
-    const settings = this.getCompanySettings();
-    const commodityRows = this.db
-      .prepare('SELECT * FROM commodities ORDER BY id ASC')
-      .all() as Array<Record<string, unknown>>;
+  public async listCommodityStockStatus(asOfDate?: string): Promise<CommodityStockStatus[]> {
+    const settings = (await this.getCompanySettings());
+    const commodityRows = (await this.execDb.all('SELECT * FROM commodities ORDER BY id ASC')) as Array<Record<string, unknown>>;
 
     let movementSql = 'SELECT * FROM stock_movements';
     const movementParams: unknown[] = [];
@@ -972,9 +902,7 @@ export class CorePlatformService {
     }
     movementSql += ' ORDER BY transaction_date ASC, created_at ASC';
 
-    const movementRows = this.db
-      .prepare(movementSql)
-      .all(...movementParams) as Array<Record<string, unknown>>;
+    const movementRows = (await this.execDb.all(movementSql, ...movementParams)) as Array<Record<string, unknown>>;
 
     const movementsByCommodity = new Map<string, Array<Record<string, unknown>>>();
     for (const m of movementRows) {
@@ -1107,7 +1035,7 @@ export class CorePlatformService {
     });
   }
 
-  public listStockMovements(commodityId?: string): StockMovementRecord[] {
+  public async listStockMovements(commodityId?: string): Promise<StockMovementRecord[]> {
     let sql = `SELECT * FROM stock_movements`;
     const params: unknown[] = [];
     if (commodityId) {
@@ -1115,7 +1043,7 @@ export class CorePlatformService {
       params.push(commodityId);
     }
     sql += ` ORDER BY transaction_date DESC, created_at DESC LIMIT 100`;
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all(sql, ...params)) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapStockMovementRow(r));
   }
 
@@ -1149,7 +1077,7 @@ export class CorePlatformService {
     };
   }
 
-  public createCommodity(params: {
+  public async createCommodity(params: {
     code: string;
     nameEn: string;
     nameKn: string;
@@ -1166,7 +1094,7 @@ export class CorePlatformService {
     commissionRateBps?: number;
     hamaliPerBagPaise?: number;
     actor: UserProfile;
-  }): CommodityRecord {
+  }): Promise<CommodityRecord> {
     const canManageCommodity =
       params.actor.permissions.includes(PermissionKey.MANAGE_SETTINGS) ||
       params.actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS);
@@ -1193,9 +1121,7 @@ export class CorePlatformService {
       }
     }
 
-    const existingWithCode = this.db
-      .prepare('SELECT id, name_en FROM commodities WHERE code = ?')
-      .get(code) as { id: string; name_en: string } | undefined;
+    const existingWithCode = (await this.execDb.get('SELECT id, name_en FROM commodities WHERE code = ?', code)) as { id: string; name_en: string } | undefined;
     if (existingWithCode) {
       throw new Error(
         `Commodity code "${code}" is already registered (${existingWithCode.name_en}). Please enter a distinct code.`
@@ -1208,19 +1134,14 @@ export class CorePlatformService {
     const trackingMode = params.stockTrackingMode ?? 'BOTH';
     const gstApplicable = params.gstApplicableDefault ? 1 : 0;
 
-    this.db
-      .prepare(
-        `
+    (await this.execDb.run(`
       INSERT INTO commodities (
         id, code, name_en, name_kn, grade_variety, hsn_code, default_unit,
         reference_bag_weight_kg, low_stock_threshold_grams, standard_rate_per_quintal_paise,
         stock_tracking_mode, gst_applicable_default, cgst_rate_bps, sgst_rate_bps, igst_rate_bps,
         commission_rate_bps, hamali_per_bag_paise, status, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, 'QUINTAL', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
-    `
-      )
-      .run(
-        id,
+    `, id,
         code,
         params.nameEn.trim(),
         params.nameKn.trim() || params.nameEn.trim(),
@@ -1236,10 +1157,9 @@ export class CorePlatformService {
         params.igstRateBps ?? 0,
         params.commissionRateBps ?? 0,
         params.hamaliPerBagPaise ?? 0,
-        nowIso
-      );
+        nowIso));
 
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'COMMODITY_MASTER',
       entityId: id,
       action: 'CREATE_COMMODITY',
@@ -1247,7 +1167,7 @@ export class CorePlatformService {
       reason: `Added new commodity ${params.nameEn} (${code}) to Commodity Master`,
       approvedBy: params.actor.fullName,
       actor: params.actor,
-    });
+    }));
 
     return {
       id,
@@ -1277,7 +1197,7 @@ export class CorePlatformService {
    * Optional user-triggered helper to populate the 11 standard agricultural crops from SRS Section 6.1
    * with ₹0 rates and 0 stock (never auto-seeded on startup).
    */
-  public seedSrsStandardCommodities(actor: UserProfile): CommodityRecord[] {
+  public async seedSrsStandardCommodities(actor: UserProfile): Promise<CommodityRecord[]> {
     const canManageCommodity =
       actor.permissions.includes(PermissionKey.MANAGE_SETTINGS) ||
       actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS);
@@ -1300,12 +1220,10 @@ export class CorePlatformService {
 
     const created: CommodityRecord[] = [];
     for (const crop of standardCrops) {
-      const exists = this.db
-        .prepare('SELECT id FROM commodities WHERE code = ?')
-        .get(crop.code) as Record<string, unknown> | undefined;
+      const exists = (await this.execDb.get('SELECT id FROM commodities WHERE code = ?', crop.code)) as Record<string, unknown> | undefined;
       if (!exists) {
         created.push(
-          this.createCommodity({
+          (await this.createCommodity({
             code: crop.code,
             nameEn: crop.en,
             nameKn: crop.kn,
@@ -1315,14 +1233,14 @@ export class CorePlatformService {
             lowStockThresholdQuintals: 0,
             standardRatePerQuintalPaise: 0,
             actor,
-          })
+          }))
         );
       }
     }
     return created;
   }
 
-  public updateCommodity(params: {
+  public async updateCommodity(params: {
     id: string;
     nameEn: string;
     nameKn: string;
@@ -1334,7 +1252,7 @@ export class CorePlatformService {
     status: 'ACTIVE' | 'INACTIVE';
     reason: string;
     actor: UserProfile;
-  }): CommodityRecord {
+  }): Promise<CommodityRecord> {
     const canManageCommodity =
       params.actor.permissions.includes(PermissionKey.MANAGE_SETTINGS) ||
       params.actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS);
@@ -1345,26 +1263,19 @@ export class CorePlatformService {
       throw new Error('Audit reason is required to modify or deactivate a commodity.');
     }
 
-    const existing = this.db
-      .prepare('SELECT * FROM commodities WHERE id = ?')
-      .get(params.id) as Record<string, unknown> | undefined;
+    const existing = (await this.execDb.get('SELECT * FROM commodities WHERE id = ?', params.id)) as Record<string, unknown> | undefined;
     if (!existing) {
       throw new Error(`Commodity not found: ${params.id}`);
     }
 
     const lowStockGrams = Math.round((params.lowStockThresholdQuintals || 0) * 100_000);
-    this.db
-      .prepare(
-        `
+    (await this.execDb.run(`
       UPDATE commodities
       SET name_en = ?, name_kn = ?, grade_variety = ?, hsn_code = ?,
           reference_bag_weight_kg = ?, low_stock_threshold_grams = ?,
           standard_rate_per_quintal_paise = ?, status = ?
       WHERE id = ?
-    `
-      )
-      .run(
-        params.nameEn.trim(),
+    `, params.nameEn.trim(),
         params.nameKn.trim(),
         params.gradeVariety.trim(),
         params.hsnCode.trim(),
@@ -1372,10 +1283,9 @@ export class CorePlatformService {
         lowStockGrams,
         params.standardRatePerQuintalPaise || 0,
         params.status,
-        params.id
-      );
+        params.id));
 
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'COMMODITY_MASTER',
       entityId: params.id,
       action: 'UPDATE_COMMODITY',
@@ -1396,11 +1306,9 @@ export class CorePlatformService {
       reason: params.reason.trim(),
       approvedBy: params.actor.fullName,
       actor: params.actor,
-    });
+    }));
 
-    const updated = this.db
-      .prepare('SELECT * FROM commodities WHERE id = ?')
-      .get(params.id) as Record<string, unknown>;
+    const updated = (await this.execDb.get('SELECT * FROM commodities WHERE id = ?', params.id)) as Record<string, unknown>;
 
     return {
       id: String(updated.id),
@@ -1424,7 +1332,7 @@ export class CorePlatformService {
    * CHUNK 4: Atomic Commodity Purchase (AT-05), Sale (AT-06), Dalali Agency Lot (AT-07),
    * and Stock Adjustment Engine integrated with the Central Khata Book.
    */
-  public recordStockMovement(params: {
+  public async recordStockMovement(params: {
     commodityId: string;
     transactionDate: string;
     direction: StockMovementDirection;
@@ -1445,9 +1353,9 @@ export class CorePlatformService {
     idempotencyKey?: string;
     reason: string;
     actor: UserProfile;
-  }): StockMovementRecord {
+  }): Promise<StockMovementRecord> {
     // Closed-day check unconditionally before any stock movement
-    this.assertDayOpenForPosting(params.transactionDate);
+    (await this.assertDayOpenForPosting(params.transactionDate));
 
     // Stock adjustments require APPROVE_CORRECTIONS permission and an audit reason (SRS Sec 6.3 & 17.3)
     if (params.direction === 'ADJUSTMENT') {
@@ -1459,18 +1367,17 @@ export class CorePlatformService {
       this.requirePermission(params.actor, PermissionKey.CREATE_TRADING_BILLS);
     }
 
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       // Idempotency check (AT-13)
       if (params.idempotencyKey) {
-        const existingMove = this.db
-          .prepare('SELECT * FROM stock_movements WHERE idempotency_key = ?')
-          .get(params.idempotencyKey) as Record<string, unknown> | undefined;
+        const existingMove = (await this.execDb.get('SELECT * FROM stock_movements WHERE idempotency_key = ?', params.idempotencyKey)) as Record<string, unknown> | undefined;
         if (existingMove) {
           return this.mapStockMovementRow(existingMove);
         }
       }
 
-      const currentStatus = this.listCommodityStockStatus().find(
+      const currentStatus = (await this.listCommodityStockStatus()).find(
         (s) => s.commodity.id === params.commodityId
       );
       if (!currentStatus) {
@@ -1498,12 +1405,12 @@ export class CorePlatformService {
           ? DocumentSeriesType.GOODS_OUT
           : DocumentSeriesType.STOCK_ADJ;
 
-      const issuedNo = this.allocateDocumentNumber({
+      const issuedNo = (await this.allocateDocumentNumber({
         docType: docSeriesType,
         referenceEntityId: `STK-${params.commodityId}-${Date.now()}`,
         transactionDate: params.transactionDate,
         actor: params.actor,
-      });
+      }));
 
       const signedBags =
         params.direction === 'GOODS_OUT'
@@ -1529,9 +1436,7 @@ export class CorePlatformService {
       let resolvedPartyName = params.partyName.trim() || 'Mandi Counter Party';
       let resolvedPartyType: PartyType = 'OTHER';
       if (params.partyId) {
-        const partyRow = this.db
-          .prepare('SELECT name, party_type FROM parties WHERE id = ?')
-          .get(params.partyId) as { name: string; party_type: PartyType } | undefined;
+        const partyRow = (await this.execDb.get('SELECT name, party_type FROM parties WHERE id = ?', params.partyId)) as { name: string; party_type: PartyType } | undefined;
         if (partyRow) {
           resolvedPartyName = partyRow.name;
           resolvedPartyType = partyRow.party_type;
@@ -1589,7 +1494,7 @@ export class CorePlatformService {
             lineNote: `Payable/Paid to ${resolvedPartyName} (${issuedNo.formattedNumber})`,
           });
 
-          const je = this.postJournalEntry({
+          const je = (await this.postJournalEntry({
             transactionDate: params.transactionDate,
             sourceType: 'COMMODITY_PURCHASE',
             sourceId: issuedNo.formattedNumber,
@@ -1599,7 +1504,7 @@ export class CorePlatformService {
             narration: `Owned Commodity Purchase (${currentStatus.commodity.nameEn}) from ${resolvedPartyName} — Ref ${params.referenceBillNo || issuedNo.formattedNumber}`,
             lines,
             actor: params.actor,
-          });
+          }));
           journalEntryId = je.id;
         } else if (params.direction === 'GOODS_OUT') {
           const debitAccountCode =
@@ -1645,7 +1550,7 @@ export class CorePlatformService {
             });
           }
 
-          const je = this.postJournalEntry({
+          const je = (await this.postJournalEntry({
             transactionDate: params.transactionDate,
             sourceType: 'COMMODITY_SALE',
             sourceId: issuedNo.formattedNumber,
@@ -1655,7 +1560,7 @@ export class CorePlatformService {
             narration: `Owned Commodity Sale (${currentStatus.commodity.nameEn}) to ${resolvedPartyName} — Ref ${params.referenceBillNo || issuedNo.formattedNumber}`,
             lines,
             actor: params.actor,
-          });
+          }));
           journalEntryId = je.id;
         }
       }
@@ -1663,9 +1568,7 @@ export class CorePlatformService {
       const id = `MOV-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO stock_movements (
           id, movement_no, commodity_id, transaction_date, direction, ownership_type,
           bags_delta, weight_grams_delta, gross_weight_grams, tare_weight_grams, moisture_pct,
@@ -1673,10 +1576,7 @@ export class CorePlatformService {
           settlement_mode, bank_account_id, journal_entry_id, idempotency_key,
           reference_bill_no, vehicle_no, reason, approved_by, created_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          id,
+      `, id,
           issuedNo.formattedNumber,
           params.commodityId,
           params.transactionDate,
@@ -1701,10 +1601,9 @@ export class CorePlatformService {
           params.reason.trim() || `${params.direction} recorded`,
           params.direction === 'ADJUSTMENT' ? params.actor.fullName : null,
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'STOCK_MOVEMENT',
         entityId: issuedNo.formattedNumber,
         action: `RECORD_${params.direction}_${params.ownershipType}`,
@@ -1724,22 +1623,19 @@ export class CorePlatformService {
         reason: params.reason.trim() || `${params.direction} movement`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      const inserted = this.db
-        .prepare('SELECT * FROM stock_movements WHERE id = ?')
-        .get(id) as Record<string, unknown>;
+      const inserted = (await this.execDb.get('SELECT * FROM stock_movements WHERE id = ?', id)) as Record<string, unknown>;
       return this.mapStockMovementRow(inserted);
-    });
-
-    return tx();
+    })
+    );
   }
 
   // ==========================================================================
   // CHUNK 2: FARMER REGISTRATION, PARTY MASTER & DUPLICATE DETECTION (AT-01)
   // ==========================================================================
 
-  public checkPartyDuplicates(params: {
+  public async checkPartyDuplicates(params: {
     name: string;
     village: string;
     phonePrimary: string;
@@ -1747,9 +1643,9 @@ export class CorePlatformService {
     bankAccountNo?: string;
     idProofNo?: string;
     excludePartyId?: string;
-  }): DuplicateWarningItem[] {
+  }): Promise<DuplicateWarningItem[]> {
     const warnings: DuplicateWarningItem[] = [];
-    const rows = this.db.prepare('SELECT * FROM parties').all() as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all('SELECT * FROM parties')) as Array<Record<string, unknown>>;
 
     const normName = params.name.trim().toLowerCase();
     const normVillage = params.village.trim().toLowerCase();
@@ -1830,7 +1726,7 @@ export class CorePlatformService {
     return warnings;
   }
 
-  public registerParty(params: {
+  public async registerParty(params: {
     partyType: PartyType;
     name: string;
     village?: string;
@@ -1860,7 +1756,7 @@ export class CorePlatformService {
     duplicateOverrideReason?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): { party: PartyRecord; duplicateWarnings: DuplicateWarningItem[] } {
+  }): Promise<{ party: PartyRecord; duplicateWarnings: DuplicateWarningItem[] }> {
     if (!params.name || !params.name.trim()) {
       throw new Error('Party / Farmer full name is required.');
     }
@@ -1868,14 +1764,14 @@ export class CorePlatformService {
       throw new Error('Village name is required when registering a Farmer (SRS Sec 4.1).');
     }
 
-    const warnings = this.checkPartyDuplicates({
+    const warnings = (await this.checkPartyDuplicates({
       name: params.name,
       village: params.village || '',
       phonePrimary: params.phonePrimary || '',
       phoneSecondary: params.phoneSecondary || '',
       bankAccountNo: params.bankAccountNo || '',
       idProofNo: params.idProofNo || '',
-    });
+    }));
 
     if (warnings.length > 0 && !params.ignoreDuplicateWarning) {
       throw new Error(
@@ -1883,19 +1779,20 @@ export class CorePlatformService {
       );
     }
 
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       const seriesType =
         params.partyType === 'FARMER' ? DocumentSeriesType.FARMER : DocumentSeriesType.PARTY;
       const today = getTodayIST();
       const id = `PTY-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-      const allocatedCode = this.allocateDocumentNumber({
+      const allocatedCode = (await this.allocateDocumentNumber({
         docType: seriesType,
         referenceEntityId: id,
         transactionDate: today,
         idempotencyKey: params.idempotencyKey ? `NUM-${params.idempotencyKey}` : undefined,
         actor: params.actor,
-      });
+      }));
 
       const rawBank = (params.bankAccountNo || '').trim();
       const rawIdProof = (params.idProofNo || '').trim();
@@ -1906,9 +1803,7 @@ export class CorePlatformService {
       const openingType = params.openingBalanceType === 'CR' ? 'CR' : 'DR';
       const openingDate = params.openingBalanceDate || today;
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO parties (
           id, party_code, party_type, name, village, address, phone_primary, phone_secondary,
           sms_consent, gstin, pan, nominee_name, nominee_relation, nominee_phone,
@@ -1924,10 +1819,7 @@ export class CorePlatformService {
           ?, ?, ?, ?,
           ?, 'ACTIVE', 1, ?, ?, ?
         )
-      `
-        )
-        .run(
-          id,
+      `, id,
           allocatedCode.formattedNumber,
           params.partyType,
           params.name.trim(),
@@ -1958,8 +1850,7 @@ export class CorePlatformService {
           (params.openingBalanceNotes || '').trim(),
           params.actor.fullName,
           nowIso,
-          nowIso
-        );
+          nowIso));
 
       // Post Opening Balance into Central Khata Book if > 0 (SRS Sec 10.3)
       if (openingPaise > 0) {
@@ -2009,7 +1900,7 @@ export class CorePlatformService {
                 },
               ];
 
-        this.postJournalEntry({
+        (await this.postJournalEntry({
           transactionDate: openingDate,
           sourceType: 'OPENING_BALANCE',
           sourceId: id,
@@ -2017,10 +1908,10 @@ export class CorePlatformService {
           narration: `Opening balance (${openingType}) for ${params.name.trim()} (${allocatedCode.formattedNumber})`,
           lines,
           actor: params.actor,
-        });
+        }));
       }
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'PARTY_MASTER',
         entityId: allocatedCode.formattedNumber,
         action: `REGISTER_${params.partyType}`,
@@ -2041,9 +1932,9 @@ export class CorePlatformService {
           `Registered ${params.partyType} ${params.name.trim()} (${allocatedCode.formattedNumber})`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      const inserted = this.db.prepare('SELECT * FROM parties WHERE id = ?').get(id) as Record<
+      const inserted = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', id)) as Record<
         string,
         unknown
       >;
@@ -2051,12 +1942,11 @@ export class CorePlatformService {
         party: this.mapPartyRow(inserted, false),
         duplicateWarnings: warnings,
       };
-    });
-
-    return tx();
+    })
+    );
   }
 
-  public updateParty(params: {
+  public async updateParty(params: {
     id: string;
     name: string;
     village?: string;
@@ -2077,14 +1967,12 @@ export class CorePlatformService {
     expectedVersion?: number;
     reason: string;
     actor: UserProfile;
-  }): PartyRecord {
+  }): Promise<PartyRecord> {
     if (!params.reason || params.reason.trim().length < 3) {
       throw new Error('Audit reason is required to update or deactivate a Farmer / Party record.');
     }
 
-    const existing = this.db
-      .prepare('SELECT * FROM parties WHERE id = ?')
-      .get(params.id) as Record<string, unknown> | undefined;
+    const existing = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.id)) as Record<string, unknown> | undefined;
     if (!existing) {
       throw new Error(`Party not found: ${params.id}`);
     }
@@ -2105,9 +1993,7 @@ export class CorePlatformService {
     const isDeactivating = existing.status === 'ACTIVE' && nextStatus === 'INACTIVE';
 
     // NOTE: party_code is NEVER modified even when name or phone changes (SRS Sec 4.1)
-    this.db
-      .prepare(
-        `
+    (await this.execDb.run(`
       UPDATE parties SET
         name = ?, village = ?, address = ?, phone_primary = ?, phone_secondary = ?,
         sms_consent = ?, gstin = ?, pan = ?, nominee_name = ?, nominee_relation = ?,
@@ -2116,10 +2002,7 @@ export class CorePlatformService {
         deactivation_reason = ?, deactivated_at = ?,
         version = ?, updated_at = ?
       WHERE id = ?
-    `
-      )
-      .run(
-        params.name.trim(),
+    `, params.name.trim(),
         (params.village ?? String(existing.village)).trim(),
         (params.address ?? String(existing.address)).trim(),
         (params.phonePrimary ?? String(existing.phone_primary)).trim(),
@@ -2143,14 +2026,11 @@ export class CorePlatformService {
         isDeactivating ? nowIso : existing.deactivated_at,
         nextVersion,
         nowIso,
-        params.id
-      );
+        params.id));
 
-    const updated = this.db
-      .prepare('SELECT * FROM parties WHERE id = ?')
-      .get(params.id) as Record<string, unknown>;
+    const updated = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.id)) as Record<string, unknown>;
 
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'PARTY_MASTER',
       entityId: String(existing.party_code),
       action: isDeactivating ? 'DEACTIVATE_PARTY' : 'UPDATE_PARTY',
@@ -2159,25 +2039,23 @@ export class CorePlatformService {
       reason: params.reason.trim(),
       approvedBy: params.actor.fullName,
       actor: params.actor,
-    });
+    }));
 
     return this.mapPartyRow(updated, false);
   }
 
-  public deleteParty(params: {
+  public async deleteParty(params: {
     id: string;
     reason: string;
     actor: UserProfile;
-  }): { success: boolean; message: string; deletedPartyCode: string } {
+  }): Promise<{ success: boolean; message: string; deletedPartyCode: string }> {
     this.requirePermission(params.actor, PermissionKey.APPROVE_CORRECTIONS);
 
     if (!params.reason || params.reason.trim().length < 3) {
       throw new Error('Audit reason is required to delete a Farmer / Party.');
     }
 
-    const existing = this.db
-      .prepare('SELECT * FROM parties WHERE id = ?')
-      .get(params.id) as Record<string, unknown> | undefined;
+    const existing = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.id)) as Record<string, unknown> | undefined;
     if (!existing) {
       throw new Error(`Party not found: ${params.id}`);
     }
@@ -2188,42 +2066,42 @@ export class CorePlatformService {
 
     // Check transactional dependencies
     const loansCount = (
-      this.db.prepare('SELECT count(*) as c FROM loans WHERE farmer_id = ?').get(partyId) as {
+      (await this.execDb.get('SELECT count(*) as c FROM loans WHERE farmer_id = ?', partyId)) as {
         c: number;
       }
     ).c;
     const farmerPattisCount = (
-      this.db.prepare('SELECT count(*) as c FROM farmer_pattis WHERE farmer_id = ?').get(partyId) as {
+      (await this.execDb.get('SELECT count(*) as c FROM farmer_pattis WHERE farmer_id = ?', partyId)) as {
         c: number;
       }
     ).c;
     const kharidiPattisCount = (
-      this.db.prepare('SELECT count(*) as c FROM kharidi_pattis WHERE buyer_id = ?').get(partyId) as {
+      (await this.execDb.get('SELECT count(*) as c FROM kharidi_pattis WHERE buyer_id = ?', partyId)) as {
         c: number;
       }
     ).c;
     const dalaliVikriCount = (
-      this.db.prepare('SELECT count(*) as c FROM dalali_vikri_pattis WHERE farmer_id = ?').get(partyId) as {
+      (await this.execDb.get('SELECT count(*) as c FROM dalali_vikri_pattis WHERE farmer_id = ?', partyId)) as {
         c: number;
       }
     ).c;
     const dalaliKharidiCount = (
-      this.db.prepare('SELECT count(*) as c FROM dalali_kharidi_pattis WHERE buyer_id = ?').get(partyId) as {
+      (await this.execDb.get('SELECT count(*) as c FROM dalali_kharidi_pattis WHERE buyer_id = ?', partyId)) as {
         c: number;
       }
     ).c;
     const billsCount = (
-      this.db.prepare('SELECT count(*) as c FROM cash_credit_bills WHERE buyer_id = ?').get(partyId) as {
+      (await this.execDb.get('SELECT count(*) as c FROM cash_credit_bills WHERE buyer_id = ?', partyId)) as {
         c: number;
       }
     ).c;
     const collectionsCount = (
-      this.db.prepare('SELECT count(*) as c FROM collections_receipts WHERE buyer_id = ?').get(partyId) as {
+      (await this.execDb.get('SELECT count(*) as c FROM collections_receipts WHERE buyer_id = ?', partyId)) as {
         c: number;
       }
     ).c;
     const stockMovementsCount = (
-      this.db.prepare('SELECT count(*) as c FROM stock_movements WHERE party_id = ?').get(partyId) as {
+      (await this.execDb.get('SELECT count(*) as c FROM stock_movements WHERE party_id = ?', partyId)) as {
         c: number;
       }
     ).c;
@@ -2246,13 +2124,9 @@ export class CorePlatformService {
 
     // Check non-opening journal lines
     const operationalJournalLines = (
-      this.db
-        .prepare(
-          `SELECT count(*) as c FROM journal_lines jl
+      (await this.execDb.get(`SELECT count(*) as c FROM journal_lines jl
            JOIN journal_entries je ON jl.journal_entry_id = je.id
-           WHERE jl.party_id = ? AND je.source_type != 'OPENING_BALANCE'`
-        )
-        .get(partyId) as { c: number }
+           WHERE jl.party_id = ? AND je.source_type != 'OPENING_BALANCE'`, partyId)) as { c: number }
     ).c;
 
     if (operationalJournalLines > 0) {
@@ -2261,24 +2135,23 @@ export class CorePlatformService {
       );
     }
 
-    const tx = this.db.transaction(() => {
+    await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       // Clean up opening balance journal entry if any
-      const openingEntries = this.db
-        .prepare(`SELECT id FROM journal_entries WHERE source_type = 'OPENING_BALANCE' AND source_id = ?`)
-        .all(partyId) as Array<{ id: string }>;
+      const openingEntries = (await this.execDb.all(`SELECT id FROM journal_entries WHERE source_type = 'OPENING_BALANCE' AND source_id = ?`, partyId)) as Array<{ id: string }>;
 
       for (const entry of openingEntries) {
-        this.db.prepare('DELETE FROM journal_lines WHERE journal_entry_id = ?').run(entry.id);
-        this.db.prepare('DELETE FROM journal_entries WHERE id = ?').run(entry.id);
+        (await this.execDb.run('DELETE FROM journal_lines WHERE journal_entry_id = ?', entry.id));
+        (await this.execDb.run('DELETE FROM journal_entries WHERE id = ?', entry.id));
       }
 
       // Also clean up any orphan journal_lines for this party
-      this.db.prepare('DELETE FROM journal_lines WHERE party_id = ?').run(partyId);
+      (await this.execDb.run('DELETE FROM journal_lines WHERE party_id = ?', partyId));
 
       // Delete party record
-      this.db.prepare('DELETE FROM parties WHERE id = ?').run(partyId);
+      (await this.execDb.run('DELETE FROM parties WHERE id = ?', partyId));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'PARTY_MASTER',
         entityId: partyCode,
         action: 'DELETE_PARTY',
@@ -2286,10 +2159,9 @@ export class CorePlatformService {
         reason: params.reason.trim(),
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
-    });
-
-    tx();
+      }));
+    })
+    );
     return {
       success: true,
       message: `Farmer/Party ${partyName} (${partyCode}) deleted successfully.`,
@@ -2297,11 +2169,11 @@ export class CorePlatformService {
     };
   }
 
-  public listParties(filters?: {
+  public async listParties(filters?: {
     partyType?: string;
     search?: string;
     status?: string;
-  }): PartyRecord[] {
+  }): Promise<PartyRecord[]> {
     let sql = `SELECT * FROM parties WHERE 1=1`;
     const params: unknown[] = [];
 
@@ -2320,18 +2192,16 @@ export class CorePlatformService {
     }
 
     sql += ` ORDER BY created_at DESC, party_code DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all(sql, ...params)) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapPartyRow(r, false));
   }
 
-  public getPartyById(
+  public async getPartyById(
     partyId: string,
     actor: UserProfile,
     unmaskSensitive = false
-  ): PartyRecord {
-    const row = this.db
-      .prepare('SELECT * FROM parties WHERE id = ? OR party_code = ?')
-      .get(partyId, partyId) as Record<string, unknown> | undefined;
+  ): Promise<PartyRecord> {
+    const row = (await this.execDb.get('SELECT * FROM parties WHERE id = ? OR party_code = ?', partyId, partyId)) as Record<string, unknown> | undefined;
     if (!row) {
       throw new Error(`Party not found: ${partyId}`);
     }
@@ -2345,14 +2215,14 @@ export class CorePlatformService {
           `PERMISSION_DENIED: Role "${actor.role}" is not permitted to unmask sensitive farmer bank, ID proof, or signature records.`
         );
       }
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'PARTY_SENSITIVE_KYC',
         entityId: String(row.party_code),
         action: 'UNMASK_PARTY_SENSITIVE_KYC',
         afterData: { partyCode: row.party_code, name: row.name, viewedByRole: actor.role },
         reason: 'Authorized inspection of unmasked Farmer/Party bank, ID, and signature KYC',
         actor,
-      });
+      }));
     }
 
     return this.mapPartyRow(row, unmaskSensitive);
@@ -2413,10 +2283,8 @@ export class CorePlatformService {
   // CHUNK 2: CENTRAL KHATA BOOK & DOUBLE-ENTRY POSTING ENGINE (SRS Sec 3, 10)
   // ==========================================================================
 
-  public listAccountsWithBalances(toDate?: string): AccountRecord[] {
-    const accounts = this.db
-      .prepare('SELECT * FROM accounts ORDER BY code ASC')
-      .all() as Array<Record<string, unknown>>;
+  public async listAccountsWithBalances(toDate?: string): Promise<AccountRecord[]> {
+    const accounts = (await this.execDb.all('SELECT * FROM accounts ORDER BY code ASC')) as Array<Record<string, unknown>>;
 
     let sumsSql = `
       SELECT jl.account_id,
@@ -2432,9 +2300,7 @@ export class CorePlatformService {
     }
     sumsSql += ` GROUP BY jl.account_id`;
 
-    const sums = this.db
-      .prepare(sumsSql)
-      .all(...sumsParams) as Array<{ account_id: string; total_debit: number; total_credit: number }>;
+    const sums = (await this.execDb.all(sumsSql, ...sumsParams)) as Array<{ account_id: string; total_debit: number; total_credit: number }>;
 
     const sumMap = new Map<string, { dr: number; cr: number }>();
     for (const s of sums) {
@@ -2472,7 +2338,7 @@ export class CorePlatformService {
    * 2. Balanced integer-paise double-entry (`SUM(debitPaise) === SUM(creditPaise) > 0`).
    * 3. Explicit separation between Accounting Dr/Cr and Cash/Bank movement (`cashFlowSummary`).
    */
-  public postJournalEntry(params: {
+  public async postJournalEntry(params: {
     transactionDate: string;
     sourceType: string;
     sourceId: string;
@@ -2481,22 +2347,21 @@ export class CorePlatformService {
     lines: JournalLineInput[];
     reversalOfEntryId?: string | null;
     actor: UserProfile;
-  }): JournalEntryRecord {
-    const tx = this.db.transaction(() => {
+  }): Promise<JournalEntryRecord> {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       if (!params.idempotencyKey || !params.idempotencyKey.trim()) {
         throw new Error('idempotencyKey is mandatory for all accounting postings.');
       }
 
       // 1. Idempotency check (AT-13): return existing entry if already posted
-      const existingEntry = this.db
-        .prepare('SELECT * FROM journal_entries WHERE idempotency_key = ?')
-        .get(params.idempotencyKey.trim()) as Record<string, unknown> | undefined;
+      const existingEntry = (await this.execDb.get('SELECT * FROM journal_entries WHERE idempotency_key = ?', params.idempotencyKey.trim())) as Record<string, unknown> | undefined;
       if (existingEntry) {
-        return this.getJournalEntryById(String(existingEntry.id));
+        return (await this.getJournalEntryById(String(existingEntry.id)));
       }
 
       // 1b. Closed-Day Lock Enforcement (SRS Sec 11.4, AT-15)
-      this.assertDayOpenForPosting(params.transactionDate);
+      (await this.assertDayOpenForPosting(params.transactionDate));
 
       if (!Array.isArray(params.lines) || params.lines.length < 2) {
         throw new Error('UNBALANCED_JOURNAL: A double-entry journal posting requires at least 2 lines.');
@@ -2506,7 +2371,8 @@ export class CorePlatformService {
       let totalCreditPaise = 0;
       const cashDirections = new Set<CashFlowDirection>();
 
-      const resolvedLines = params.lines.map((line, idx) => {
+      const resolvedLines = await Promise.all(
+        params.lines.map(async (line, idx) => {
         const dr = Math.round(Number(line.debitPaise || 0));
         const cr = Math.round(Number(line.creditPaise || 0));
         if (dr < 0 || cr < 0 || (dr === 0 && cr === 0) || (dr > 0 && cr > 0)) {
@@ -2515,9 +2381,7 @@ export class CorePlatformService {
           );
         }
 
-        const accRow = this.db
-          .prepare('SELECT * FROM accounts WHERE code = ?')
-          .get(line.accountCode) as Record<string, unknown> | undefined;
+        const accRow = (await this.execDb.get('SELECT * FROM accounts WHERE code = ?', line.accountCode)) as Record<string, unknown> | undefined;
         if (!accRow) {
           throw new Error(`Account code not found in Chart of Accounts: ${line.accountCode}`);
         }
@@ -2550,7 +2414,8 @@ export class CorePlatformService {
           cashDirection: cashDir,
           lineNote: (line.lineNote || '').trim(),
         };
-      });
+        })
+      );
 
       if (totalDebitPaise !== totalCreditPaise || totalDebitPaise <= 0) {
         throw new Error(
@@ -2565,29 +2430,24 @@ export class CorePlatformService {
         cashFlowSummary = cashDirections.has('TRANSFER') ? 'TRANSFER' : 'MIXED';
       }
 
-      const issuedNo = this.allocateDocumentNumber({
+      const issuedNo = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.JOURNAL,
         referenceEntityId: `${params.sourceType}:${params.sourceId}`,
         transactionDate: params.transactionDate,
         idempotencyKey: `NUM-JE-${params.idempotencyKey.trim()}`,
         actor: params.actor,
-      });
+      }));
 
       const entryId = `JE-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO journal_entries (
           id, entry_no, transaction_date, source_type, source_id, idempotency_key,
           narration, total_debit_paise, total_credit_paise, cash_flow_summary,
           status, reversal_of_entry_id, created_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'POSTED', ?, ?, ?)
-      `
-        )
-        .run(
-          entryId,
+      `, entryId,
           issuedNo.formattedNumber,
           params.transactionDate,
           params.sourceType,
@@ -2599,58 +2459,51 @@ export class CorePlatformService {
           cashFlowSummary,
           params.reversalOfEntryId ?? null,
           params.actor.fullName,
-          nowIso
-        );
-
-      const insertLine = this.db.prepare(
-        `
-        INSERT INTO journal_lines (
-          id, journal_entry_id, line_no, account_id, account_code, party_id,
-          bank_account_id, ledger_bucket, debit_paise, credit_paise, cash_direction, line_note
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-      );
+          nowIso));
 
       for (const l of resolvedLines) {
-        insertLine.run(
-          `JL-${entryId}-${l.lineNo}`,
-          entryId,
-          l.lineNo,
-          l.accountId,
-          l.accountCode,
-          l.partyId,
-          l.bankAccountId,
-          l.ledgerBucket,
-          l.debitPaise,
-          l.creditPaise,
-          l.cashDirection,
-          l.lineNote
-        );
+        (await this.execDb.run(`
+          INSERT INTO journal_lines (
+            id, journal_entry_id, line_no, account_id, account_code, party_id,
+            bank_account_id, ledger_bucket, debit_paise, credit_paise, cash_direction, line_note
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, `JL-${entryId}-${l.lineNo}`,
+            entryId,
+            l.lineNo,
+            l.accountId,
+            l.accountCode,
+            l.partyId,
+            l.bankAccountId,
+            l.ledgerBucket,
+            l.debitPaise,
+            l.creditPaise,
+            l.cashDirection,
+            l.lineNote));
       }
 
-      return this.getJournalEntryById(entryId);
-    });
-
-    return tx();
+      return (await this.getJournalEntryById(entryId));
+    })
+    );
   }
 
   /**
    * Controlled Reversal of a posted Journal Entry (SRS Sec 3 & 17.3, AT-14).
    * Preserves the original entry, marks it REVERSED, and posts an offsetting entry.
    */
-  public reverseJournalEntry(params: {
+  public async reverseJournalEntry(params: {
     entryId: string;
     reversalDate: string;
     reason: string;
     actor: UserProfile;
-  }): JournalEntryRecord {
+  }): Promise<JournalEntryRecord> {
     this.requirePermission(params.actor, PermissionKey.APPROVE_CORRECTIONS);
     if (!params.reason || params.reason.trim().length < 3) {
       throw new Error('A clear audit reason is mandatory to reverse a posted journal entry.');
     }
 
-    const tx = this.db.transaction(() => {
-      const original = this.getJournalEntryById(params.entryId);
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const original = (await this.getJournalEntryById(params.entryId));
       if (original.status === 'REVERSED' || original.reversedByEntryId) {
         throw new Error(`Journal entry ${original.entryNo} has already been reversed.`);
       }
@@ -2674,7 +2527,7 @@ export class CorePlatformService {
         lineNote: `Reversal of ${original.entryNo}: ${l.lineNote}`,
       }));
 
-      const reversalEntry = this.postJournalEntry({
+      const reversalEntry = (await this.postJournalEntry({
         transactionDate: params.reversalDate,
         sourceType: 'REVERSAL',
         sourceId: original.entryNo,
@@ -2683,19 +2536,15 @@ export class CorePlatformService {
         lines: reversalLines,
         reversalOfEntryId: original.id,
         actor: params.actor,
-      });
+      }));
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         UPDATE journal_entries
         SET status = 'REVERSED', reversed_by_entry_id = ?, reversal_reason = ?
         WHERE id = ?
-      `
-        )
-        .run(reversalEntry.id, params.reason.trim(), original.id);
+      `, reversalEntry.id, params.reason.trim(), original.id));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'KHATA_JOURNAL_ENTRY',
         entityId: original.entryNo,
         action: 'REVERSE_JOURNAL_ENTRY',
@@ -2708,25 +2557,20 @@ export class CorePlatformService {
         reason: params.reason.trim(),
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
       return reversalEntry;
-    });
-
-    return tx();
+    })
+    );
   }
 
-  public getJournalEntryById(entryId: string): JournalEntryRecord {
-    const row = this.db
-      .prepare('SELECT * FROM journal_entries WHERE id = ? OR entry_no = ?')
-      .get(entryId, entryId) as Record<string, unknown> | undefined;
+  public async getJournalEntryById(entryId: string): Promise<JournalEntryRecord> {
+    const row = (await this.execDb.get('SELECT * FROM journal_entries WHERE id = ? OR entry_no = ?', entryId, entryId)) as Record<string, unknown> | undefined;
     if (!row) {
       throw new Error(`Journal entry not found: ${entryId}`);
     }
 
-    const lineRows = this.db
-      .prepare(
-        `
+    const lineRows = (await this.execDb.all(`
       SELECT jl.*, a.name_en as account_name_en, a.name_kn as account_name_kn,
              p.party_code, p.name as party_name
       FROM journal_lines jl
@@ -2734,9 +2578,7 @@ export class CorePlatformService {
       LEFT JOIN parties p ON p.id = jl.party_id
       WHERE jl.journal_entry_id = ?
       ORDER BY jl.line_no ASC
-    `
-      )
-      .all(row.id) as Array<Record<string, unknown>>;
+    `, row.id)) as Array<Record<string, unknown>>;
 
     return {
       id: String(row.id),
@@ -2776,14 +2618,14 @@ export class CorePlatformService {
     };
   }
 
-  public getCompanyKhataBook(filters?: {
+  public async getCompanyKhataBook(filters?: {
     fromDate?: string;
     toDate?: string;
     sourceType?: string;
     accountCode?: string;
     actor?: UserProfile;
   }) {
-    const accounts = this.listAccountsWithBalances(filters?.toDate);
+    const accounts = (await this.listAccountsWithBalances(filters?.toDate));
 
     let whereClause = '1=1';
     const params: unknown[] = [];
@@ -2809,8 +2651,8 @@ export class CorePlatformService {
     }
 
     const sql = `SELECT id FROM journal_entries WHERE ${whereClause} ORDER BY transaction_date DESC, created_at DESC LIMIT 150`;
-    const idRows = this.db.prepare(sql).all(...params) as Array<{ id: string }>;
-    let entries = idRows.map((r) => this.getJournalEntryById(r.id));
+    const idRows = (await this.execDb.all(sql, ...params)) as Array<{ id: string }>;
+    let entries = await Promise.all(idRows.map(async (r) => await this.getJournalEntryById(r.id)));
 
     // Mask restricted personal entries for non-privileged actors
     const isPrivileged =
@@ -2820,9 +2662,7 @@ export class CorePlatformService {
         filters.actor.permissions.includes(PermissionKey.VIEW_SENSITIVE_KYC));
 
     if (!isPrivileged) {
-      const restrictedRows = this.db
-        .prepare('SELECT id FROM expenses_commitments WHERE is_restricted_personal = 1')
-        .all() as Array<{ id: string }>;
+      const restrictedRows = (await this.execDb.all('SELECT id FROM expenses_commitments WHERE is_restricted_personal = 1')) as Array<{ id: string }>;
       const restrictedIds = new Set(restrictedRows.map((r) => r.id));
 
       entries = entries.map((e) => {
@@ -2850,9 +2690,7 @@ export class CorePlatformService {
     let bankOutPaise = 0;
     let nonCashAdjustmentPaise = 0;
 
-    const aggregateRow = this.db
-      .prepare(
-        `SELECT
+    const aggregateRow = (await this.execDb.get(`SELECT
            COALESCE(SUM(jl.debit_paise), 0) as total_dr,
            COALESCE(SUM(jl.credit_paise), 0) as total_cr,
            COALESCE(SUM(CASE WHEN jl.cash_direction = 'CASH_IN' THEN jl.debit_paise ELSE 0 END), 0) as cash_in,
@@ -2862,9 +2700,7 @@ export class CorePlatformService {
            COALESCE(SUM(CASE WHEN jl.cash_direction = 'NON_CASH' THEN jl.debit_paise ELSE 0 END), 0) as non_cash
          FROM journal_lines jl
          JOIN journal_entries ON journal_entries.id = jl.journal_entry_id
-         WHERE ${whereClause}`
-      )
-      .get(...params) as
+         WHERE ${whereClause}`, ...params)) as
       | {
           total_dr: number;
           total_cr: number;
@@ -2905,17 +2741,15 @@ export class CorePlatformService {
    * Computes a Party / Farmer Sub-Ledger Statement with distinct Loan Principal, Interest,
    * Crop Proceeds, and Deductions buckets (SRS Sec 10.1).
    */
-  public getPartyLedgerStatement(params: {
+  public async getPartyLedgerStatement(params: {
     partyId: string;
     fromDate?: string;
     toDate?: string;
     actor: UserProfile;
-  }): PartyLedgerStatement {
-    const party = this.getPartyById(params.partyId, params.actor, false);
+  }): Promise<PartyLedgerStatement> {
+    const party = (await this.getPartyById(params.partyId, params.actor, false));
 
-    const allLineRows = this.db
-      .prepare(
-        `
+    const allLineRows = (await this.execDb.all(`
       SELECT jl.*, je.entry_no, je.transaction_date, je.source_type, je.source_id, je.narration,
              a.name_en as account_name_en
       FROM journal_lines jl
@@ -2923,9 +2757,7 @@ export class CorePlatformService {
       JOIN accounts a ON a.id = jl.account_id
       WHERE jl.party_id = ?
       ORDER BY je.transaction_date ASC, je.created_at ASC, jl.line_no ASC
-    `
-      )
-      .all(party.id) as Array<Record<string, unknown>>;
+    `, party.id)) as Array<Record<string, unknown>>;
 
     let openingSignedPaise = 0; // Positive = DR (Receivable from party), Negative = CR (Payable to party)
     let periodTotalDebitPaise = 0;
@@ -3018,7 +2850,7 @@ export class CorePlatformService {
   // CHUNK 3: BANK ACCOUNTS, INTERNAL TRANSFERS, CHEQUES, RECONCILIATION & LOANS
   // ==========================================================================
 
-  public createBankAccount(params: {
+  public async createBankAccount(params: {
     bankName: string;
     branchName?: string;
     accountLabel: string;
@@ -3029,13 +2861,14 @@ export class CorePlatformService {
     openingBalanceType?: 'DR' | 'CR';
     openingDate?: string;
     actor: UserProfile;
-  }): BankAccountRecord {
+  }): Promise<BankAccountRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
     if (!params.bankName.trim() || !params.accountLabel.trim() || !params.accountNumber.trim()) {
       throw new Error('Bank name, account label, and account number are required.');
     }
 
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       const id = `BNK-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       const nowIso = new Date().toISOString();
       const maskedNo = maskSensitiveValue(params.accountNumber.trim(), 4);
@@ -3043,18 +2876,13 @@ export class CorePlatformService {
       const openType = params.openingBalanceType === 'CR' ? 'CR' : 'DR';
       const openDate = params.openingDate || getTodayIST();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO bank_accounts (
           id, bank_name, branch_name, account_label, account_type,
           account_number_masked, ifsc_code, opening_balance_paise, opening_balance_type,
           reconciled_statement_balance_paise, status, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)
-      `
-        )
-        .run(
-          id,
+      `, id,
           params.bankName.trim(),
           (params.branchName || '').trim(),
           params.accountLabel.trim(),
@@ -3064,8 +2892,7 @@ export class CorePlatformService {
           openPaise,
           openType,
           openPaise,
-          nowIso
-        );
+          nowIso));
 
       if (openPaise > 0) {
         const lines: JournalLineInput[] =
@@ -3107,7 +2934,7 @@ export class CorePlatformService {
                 },
               ];
 
-        this.postJournalEntry({
+        (await this.postJournalEntry({
           transactionDate: openDate,
           sourceType: 'OPENING_BALANCE',
           sourceId: id,
@@ -3115,10 +2942,10 @@ export class CorePlatformService {
           narration: `Opening balance for bank account ${params.accountLabel.trim()} (${maskedNo})`,
           lines,
           actor: params.actor,
-        });
+        }));
       }
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'BANK_ACCOUNT',
         entityId: id,
         action: 'CREATE_BANK_ACCOUNT',
@@ -3131,31 +2958,24 @@ export class CorePlatformService {
         reason: `Added SGT bank account ${params.accountLabel.trim()} (${maskedNo})`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.listBankAccounts().find((b) => b.id === id)!;
-    });
-
-    return tx();
+      return (await this.listBankAccounts()).find((b) => b.id === id)!;
+    })
+    );
   }
 
-  public listBankAccounts(): BankAccountRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM bank_accounts ORDER BY created_at ASC')
-      .all() as Array<Record<string, unknown>>;
+  public async listBankAccounts(): Promise<BankAccountRecord[]> {
+    const rows = (await this.execDb.all('SELECT * FROM bank_accounts ORDER BY created_at ASC')) as Array<Record<string, unknown>>;
 
-    const sums = this.db
-      .prepare(
-        `
+    const sums = (await this.execDb.all(`
       SELECT bank_account_id,
              SUM(debit_paise) as dr,
              SUM(credit_paise) as cr
       FROM journal_lines
       WHERE bank_account_id IS NOT NULL AND account_code = '1002'
       GROUP BY bank_account_id
-    `
-      )
-      .all() as Array<{ bank_account_id: string; dr: number; cr: number }>;
+    `)) as Array<{ bank_account_id: string; dr: number; cr: number }>;
 
     const map = new Map<string, number>();
     for (const s of sums) {
@@ -3189,7 +3009,7 @@ export class CorePlatformService {
    * Moves funds between Cash in Hand (1001) and Bank Accounts (1002) or between two SGT Bank Accounts
    * WITHOUT creating any Income or Expense.
    */
-  public recordInternalCashBankTransfer(params: {
+  public async recordInternalCashBankTransfer(params: {
     transferType: 'CASH_TO_BANK' | 'BANK_TO_CASH' | 'BANK_TO_BANK';
     transactionDate: string;
     amountPaise: number;
@@ -3199,7 +3019,7 @@ export class CorePlatformService {
     narration?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): JournalEntryRecord {
+  }): Promise<JournalEntryRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
     const amountPaise = Math.round(Number(params.amountPaise || 0));
     if (amountPaise <= 0) {
@@ -3280,7 +3100,7 @@ export class CorePlatformService {
       params.idempotencyKey ||
       `TRF-${params.transferType}-${params.transactionDate}-${amountPaise}-${Date.now()}`;
 
-    return this.postJournalEntry({
+    return (await this.postJournalEntry({
       transactionDate: params.transactionDate,
       sourceType: 'BANK_TRANSFER',
       sourceId: params.referenceNo?.trim() || idemKey,
@@ -3290,14 +3110,14 @@ export class CorePlatformService {
         `Internal ${params.transferType.replace(/_/g, ' ')} (${params.referenceNo || 'Contra'})`,
       lines,
       actor: params.actor,
-    });
+    }));
   }
 
   /**
    * Cheque Lifecycle Engine (SRS Sec 12.3 & DR-11):
    * Pending cheques are NEVER counted as cleared bank funds until status becomes CLEARED.
    */
-  public createCheque(params: {
+  public async createCheque(params: {
     chequeNo: string;
     chequeDate: string;
     direction: ChequeDirection;
@@ -3307,7 +3127,7 @@ export class CorePlatformService {
     amountPaise: number;
     purpose?: string;
     actor: UserProfile;
-  }): ChequeRecord {
+  }): Promise<ChequeRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
     const amountPaise = Math.round(Number(params.amountPaise || 0));
     if (!params.chequeNo.trim() || !params.bankAccountId || amountPaise <= 0) {
@@ -3317,17 +3137,12 @@ export class CorePlatformService {
     const id = `CHQ-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
     const nowIso = new Date().toISOString();
 
-    this.db
-      .prepare(
-        `
+    (await this.execDb.run(`
       INSERT INTO cheques (
         id, cheque_no, cheque_date, direction, bank_account_id, party_id,
         party_name, amount_paise, purpose, status, created_by, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)
-    `
-      )
-      .run(
-        id,
+    `, id,
         params.chequeNo.trim(),
         params.chequeDate,
         params.direction,
@@ -3337,10 +3152,9 @@ export class CorePlatformService {
         amountPaise,
         (params.purpose || '').trim(),
         params.actor.fullName,
-        nowIso
-      );
+        nowIso));
 
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'CHEQUE_REGISTER',
       entityId: id,
       action: `REGISTER_${params.direction}_CHEQUE`,
@@ -3353,24 +3167,23 @@ export class CorePlatformService {
       reason: `Registered ${params.direction} cheque #${params.chequeNo.trim()} (Pending clearance)`,
       approvedBy: params.actor.fullName,
       actor: params.actor,
-    });
+    }));
 
-    return this.listCheques().find((c) => c.id === id)!;
+    return (await this.listCheques()).find((c) => c.id === id)!;
   }
 
-  public updateChequeStatus(params: {
+  public async updateChequeStatus(params: {
     chequeId: string;
     newStatus: ChequeStatus;
     actionDate: string;
     reason?: string;
     actor: UserProfile;
-  }): ChequeRecord {
+  }): Promise<ChequeRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
 
-    const tx = this.db.transaction(() => {
-      const row = this.db
-        .prepare('SELECT * FROM cheques WHERE id = ?')
-        .get(params.chequeId) as Record<string, unknown> | undefined;
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const row = (await this.execDb.get('SELECT * FROM cheques WHERE id = ?', params.chequeId)) as Record<string, unknown> | undefined;
       if (!row) {
         throw new Error(`Cheque not found: ${params.chequeId}`);
       }
@@ -3390,9 +3203,7 @@ export class CorePlatformService {
       // Determine party control account if linked
       let partyControlAccount = direction === 'RECEIVED' ? '1102' : '1101';
       if (partyId) {
-        const pRow = this.db
-          .prepare('SELECT party_type FROM parties WHERE id = ?')
-          .get(partyId) as { party_type: PartyType } | undefined;
+        const pRow = (await this.execDb.get('SELECT party_type FROM parties WHERE id = ?', partyId)) as { party_type: PartyType } | undefined;
         if (pRow) {
           partyControlAccount =
             pRow.party_type === 'FARMER'
@@ -3443,7 +3254,7 @@ export class CorePlatformService {
                 },
               ];
 
-        const je = this.postJournalEntry({
+        const je = (await this.postJournalEntry({
           transactionDate: params.actionDate,
           sourceType: 'CHEQUE_CLEARANCE',
           sourceId: chequeNo,
@@ -3451,44 +3262,38 @@ export class CorePlatformService {
           narration: `${direction} Cheque #${chequeNo} (${row.party_name}) cleared on ${params.actionDate}`,
           lines,
           actor: params.actor,
-        });
+        }));
         journalEntryId = je.id;
       } else if (currentStatus === 'CLEARED' && params.newStatus === 'BOUNCED') {
         if (!params.reason || params.reason.trim().length < 3) {
           throw new Error('Bounce reason is required when marking a cleared cheque as BOUNCED.');
         }
         if (journalEntryId) {
-          const rev = this.reverseJournalEntry({
+          const rev = (await this.reverseJournalEntry({
             entryId: journalEntryId,
             reversalDate: params.actionDate,
             reason: `Cheque #${chequeNo} bounced: ${params.reason.trim()}`,
             actor: params.actor,
-          });
+          }));
           reversalJournalEntryId = rev.id;
         }
       }
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         UPDATE cheques
         SET status = ?, cleared_date = ?, bounced_reason = ?,
             journal_entry_id = ?, reversal_journal_entry_id = ?
         WHERE id = ?
-      `
-        )
-        .run(
-          params.newStatus,
+      `, params.newStatus,
           params.newStatus === 'CLEARED' ? params.actionDate : row.cleared_date,
           params.newStatus === 'BOUNCED' || params.newStatus === 'CANCELLED'
             ? (params.reason || 'Cheque returned/cancelled').trim()
             : row.bounced_reason,
           journalEntryId,
           reversalJournalEntryId,
-          params.chequeId
-        );
+          params.chequeId));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'CHEQUE_REGISTER',
         entityId: String(row.id),
         action: `CHEQUE_${params.newStatus}`,
@@ -3501,15 +3306,14 @@ export class CorePlatformService {
         reason: params.reason?.trim() || `Cheque #${chequeNo} marked ${params.newStatus}`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.listCheques().find((c) => c.id === params.chequeId)!;
-    });
-
-    return tx();
+      return (await this.listCheques()).find((c) => c.id === params.chequeId)!;
+    })
+    );
   }
 
-  public listCheques(bankAccountId?: string): ChequeRecord[] {
+  public async listCheques(bankAccountId?: string): Promise<ChequeRecord[]> {
     let sql = `
       SELECT c.*, b.account_label as bank_account_label
       FROM cheques c
@@ -3521,7 +3325,7 @@ export class CorePlatformService {
       params.push(bankAccountId);
     }
     sql += ` ORDER BY c.cheque_date DESC, c.created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all(sql, ...params)) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),
       chequeNo: String(r.cheque_no),
@@ -3550,7 +3354,7 @@ export class CorePlatformService {
    * Matches imported/entered bank statement lines against SGT book journal lines
    * WITHOUT ever deleting unmatched book records.
    */
-  public addBankStatementLines(params: {
+  public async addBankStatementLines(params: {
     bankAccountId: string;
     lines: Array<{
       valueDate: string;
@@ -3560,39 +3364,33 @@ export class CorePlatformService {
       creditPaise?: number;
     }>;
     actor: UserProfile;
-  }): BankStatementLineRecord[] {
+  }): Promise<BankStatementLineRecord[]> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
     const nowIso = new Date().toISOString();
-    const insertStmt = this.db.prepare(
-      `
-      INSERT INTO bank_statement_lines (
-        id, bank_account_id, value_date, description, reference_no,
-        debit_paise, credit_paise, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'UNMATCHED', ?)
-    `
-    );
-
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       for (const l of params.lines) {
         const id = `BSL-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-        insertStmt.run(
-          id,
-          params.bankAccountId,
-          l.valueDate,
-          l.description.trim(),
-          (l.referenceNo || '').trim(),
-          Math.max(0, Math.round(l.debitPaise || 0)),
-          Math.max(0, Math.round(l.creditPaise || 0)),
-          nowIso
-        );
+        (await this.execDb.run(`
+          INSERT INTO bank_statement_lines (
+            id, bank_account_id, value_date, description, reference_no,
+            debit_paise, credit_paise, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'UNMATCHED', ?)
+        `, id,
+            params.bankAccountId,
+            l.valueDate,
+            l.description.trim(),
+            (l.referenceNo || '').trim(),
+            Math.max(0, Math.round(l.debitPaise || 0)),
+            Math.max(0, Math.round(l.creditPaise || 0)),
+            nowIso));
       }
-      return this.listBankStatementLines(params.bankAccountId);
-    });
-
-    return tx();
+      return (await this.listBankStatementLines(params.bankAccountId));
+    })
+    );
   }
 
-  public listBankStatementLines(bankAccountId?: string): BankStatementLineRecord[] {
+  public async listBankStatementLines(bankAccountId?: string): Promise<BankStatementLineRecord[]> {
     let sql = `SELECT * FROM bank_statement_lines`;
     const params: unknown[] = [];
     if (bankAccountId) {
@@ -3600,7 +3398,7 @@ export class CorePlatformService {
       params.push(bankAccountId);
     }
     sql += ` ORDER BY value_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all(sql, ...params)) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),
       bankAccountId: String(r.bank_account_id),
@@ -3618,25 +3416,22 @@ export class CorePlatformService {
     }));
   }
 
-  public reconcileBankStatement(params: {
+  public async reconcileBankStatement(params: {
     bankAccountId: string;
     actor: UserProfile;
   }) {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
 
-    const tx = this.db.transaction(() => {
-      const statementLines = this.listBankStatementLines(params.bankAccountId);
-      const bookLines = this.db
-        .prepare(
-          `
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const statementLines = (await this.listBankStatementLines(params.bankAccountId));
+      const bookLines = (await this.execDb.all(`
         SELECT jl.*, je.entry_no, je.transaction_date, je.source_id, je.narration, je.status as entry_status
         FROM journal_lines jl
         JOIN journal_entries je ON je.id = jl.journal_entry_id
         WHERE jl.bank_account_id = ? AND jl.account_code = '1002' AND je.status = 'POSTED'
         ORDER BY je.transaction_date ASC
-      `
-        )
-        .all(params.bankAccountId) as Array<Record<string, unknown>>;
+      `, params.bankAccountId)) as Array<Record<string, unknown>>;
 
       const usedBookLineIds = new Set<string>(
         statementLines
@@ -3668,20 +3463,16 @@ export class CorePlatformService {
           usedBookLineIds.add(bId);
           newlyMatchedCount++;
 
-          this.db
-            .prepare(
-              `
+          (await this.execDb.run(`
             UPDATE bank_statement_lines
             SET status = 'MATCHED', matched_journal_line_id = ?, matched_entry_no = ?,
                 reconciled_by = ?, reconciled_at = ?
             WHERE id = ?
-          `
-            )
-            .run(bId, entryNo, params.actor.fullName, nowIso, stmt.id);
+          `, bId, entryNo, params.actor.fullName, nowIso, stmt.id));
         }
       }
 
-      const updatedStatementLines = this.listBankStatementLines(params.bankAccountId);
+      const updatedStatementLines = (await this.listBankStatementLines(params.bankAccountId));
       const unmatchedBookLines = bookLines
         .filter((b) => !usedBookLineIds.has(String(b.id)))
         .map((b) => ({
@@ -3700,15 +3491,14 @@ export class CorePlatformService {
         unmatchedStatementLines: updatedStatementLines.filter((s) => s.status === 'UNMATCHED'),
         unmatchedBookLines,
       };
-    });
-
-    return tx();
+    })
+    );
   }
 
   /**
    * Farmer Loan Disbursement & Repayment Engine (SRS Sec 5.1, 5.2, AT-02, AT-03).
    */
-  public disburseFarmerLoan(params: {
+  public async disburseFarmerLoan(params: {
     farmerId: string;
     disbursementDate: string;
     principalPaise: number;
@@ -3723,28 +3513,25 @@ export class CorePlatformService {
     notes?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): LoanRecord {
+  }): Promise<LoanRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_LOANS);
     const principalPaise = Math.round(Number(params.principalPaise || 0));
     if (principalPaise <= 0) {
       throw new Error('Loan principal must be greater than zero.');
     }
 
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       const idemKey =
         params.idempotencyKey?.trim() ||
         `LOAN-${params.farmerId}-${params.disbursementDate}-${principalPaise}-${Date.now()}`;
 
-      const existingLoan = this.db
-        .prepare('SELECT id FROM loans WHERE idempotency_key = ?')
-        .get(idemKey) as { id: string } | undefined;
+      const existingLoan = (await this.execDb.get('SELECT id FROM loans WHERE idempotency_key = ?', idemKey)) as { id: string } | undefined;
       if (existingLoan) {
-        return this.getLoanById(existingLoan.id);
+        return (await this.getLoanById(existingLoan.id));
       }
 
-      const farmerRow = this.db
-        .prepare('SELECT * FROM parties WHERE id = ?')
-        .get(params.farmerId) as Record<string, unknown> | undefined;
+      const farmerRow = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.farmerId)) as Record<string, unknown> | undefined;
       if (!farmerRow) {
         throw new Error(`Farmer not found: ${params.farmerId}`);
       }
@@ -3759,7 +3546,7 @@ export class CorePlatformService {
         throw new Error(`Bank account selection is required for ${params.paymentMode} loan disbursement.`);
       }
 
-      const settings = this.getCompanySettings();
+      const settings = (await this.getCompanySettings());
       const rateBps =
         params.interestRateBps !== undefined
           ? Math.round(Number(params.interestRateBps))
@@ -3771,19 +3558,19 @@ export class CorePlatformService {
         params.repaymentOrder ?? settings.interestPolicy.repaymentAllocationOrder;
 
       const loanId = `LN-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      const issuedNo = this.allocateDocumentNumber({
+      const issuedNo = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.LOAN,
         referenceEntityId: loanId,
         transactionDate: params.disbursementDate,
         idempotencyKey: `NUM-${idemKey}`,
         actor: params.actor,
-      });
+      }));
 
       const creditAccountCode = params.paymentMode === 'CASH' ? '1001' : '1002';
       const cashDir: CashFlowDirection =
         params.paymentMode === 'CASH' ? 'CASH_OUT' : 'BANK_OUT';
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: params.disbursementDate,
         sourceType: 'LOAN_DISBURSEMENT',
         sourceId: issuedNo.formattedNumber,
@@ -3809,22 +3596,17 @@ export class CorePlatformService {
           },
         ],
         actor: params.actor,
-      });
+      }));
 
       const nowIso = new Date().toISOString();
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO loans (
           id, loan_no, farmer_id, disbursement_date, principal_paise, payment_mode,
           bank_account_id, bank_reference, interest_rate_bps, rate_unit, interest_method,
           day_count_convention, repayment_order, principal_repaid_paise, interest_paid_paise,
           status, notes, journal_entry_id, idempotency_key, created_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'ACTIVE', ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          loanId,
+      `, loanId,
           issuedNo.formattedNumber,
           String(farmerRow.id),
           params.disbursementDate,
@@ -3841,21 +3623,15 @@ export class CorePlatformService {
           je.id,
           idemKey,
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO loan_transactions (
           id, loan_id, txn_no, transaction_date, txn_type, total_amount_paise,
           principal_component_paise, interest_component_paise, payment_mode,
           bank_account_id, reference_no, journal_entry_id, notes, created_by, created_at
         ) VALUES (?, ?, ?, ?, 'DISBURSEMENT', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          `LTX-${loanId}-1`,
+      `, `LTX-${loanId}-1`,
           loanId,
           issuedNo.formattedNumber,
           params.disbursementDate,
@@ -3867,10 +3643,9 @@ export class CorePlatformService {
           je.id,
           (params.notes || 'Initial loan disbursement').trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'FARMER_LOAN',
         entityId: issuedNo.formattedNumber,
         action: 'DISBURSE_LOAN',
@@ -3886,15 +3661,14 @@ export class CorePlatformService {
         reason: `Disbursed loan ${issuedNo.formattedNumber} to ${farmerRow.name}`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getLoanById(loanId);
-    });
-
-    return tx();
+      return (await this.getLoanById(loanId));
+    })
+    );
   }
 
-  public recordLoanRepayment(params: {
+  public async recordLoanRepayment(params: {
     loanId: string;
     repaymentDate: string;
     amountPaise: number;
@@ -3907,15 +3681,16 @@ export class CorePlatformService {
     notes?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): { loan: LoanRecord; transaction: LoanTransactionRecord } {
+  }): Promise<{ loan: LoanRecord; transaction: LoanTransactionRecord }> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_LOANS);
     const amountPaise = Math.round(Number(params.amountPaise || 0));
     if (amountPaise <= 0) {
       throw new Error('Repayment amount must be greater than zero.');
     }
 
-    const tx = this.db.transaction(() => {
-      const loan = this.getLoanById(params.loanId, params.repaymentDate);
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const loan = (await this.getLoanById(params.loanId, params.repaymentDate));
       if (loan.status !== 'ACTIVE') {
         throw new Error(`Loan ${loan.loanNo} is ${loan.status} and cannot accept new repayments.`);
       }
@@ -3945,13 +3720,13 @@ export class CorePlatformService {
         interestComponentPaise = Math.max(0, amountPaise - principalComponentPaise);
       }
 
-      const receiptNo = this.allocateDocumentNumber({
+      const receiptNo = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.RECEIPT,
         referenceEntityId: `${loan.id}-${Date.now()}`,
         transactionDate: params.repaymentDate,
         idempotencyKey: params.idempotencyKey ? `NUM-${params.idempotencyKey}` : undefined,
         actor: params.actor,
-      });
+      }));
 
       const debitAccountCode = params.paymentMode === 'CASH' ? '1001' : '1002';
       const cashDir: CashFlowDirection =
@@ -3991,7 +3766,7 @@ export class CorePlatformService {
         });
       }
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: params.repaymentDate,
         sourceType: 'LOAN_REPAYMENT',
         sourceId: receiptNo.formattedNumber,
@@ -4000,7 +3775,7 @@ export class CorePlatformService {
         narration: `Loan repayment on ${loan.loanNo} from ${loan.farmerName} (${loan.farmerCode})`,
         lines,
         actor: params.actor,
-      });
+      }));
 
       const newPrincipalRepaid = loan.principalRepaidPaise + principalComponentPaise;
       const newInterestPaid = loan.interestPaidPaise + interestComponentPaise;
@@ -4010,31 +3785,22 @@ export class CorePlatformService {
           ? 'CLOSED'
           : 'ACTIVE';
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         UPDATE loans
         SET principal_repaid_paise = ?, interest_paid_paise = ?, status = ?
         WHERE id = ?
-      `
-        )
-        .run(newPrincipalRepaid, newInterestPaid, nextStatus, loan.id);
+      `, newPrincipalRepaid, newInterestPaid, nextStatus, loan.id));
 
       const txnId = `LTX-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO loan_transactions (
           id, loan_id, txn_no, transaction_date, txn_type, total_amount_paise,
           principal_component_paise, interest_component_paise, payment_mode,
           bank_account_id, reference_no, journal_entry_id, notes, created_by, created_at
         ) VALUES (?, ?, ?, ?, 'REPAYMENT', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          txnId,
+      `, txnId,
           loan.id,
           receiptNo.formattedNumber,
           params.repaymentDate,
@@ -4047,24 +3813,20 @@ export class CorePlatformService {
           je.id,
           (params.notes || `Loan repayment (${order})`).trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
-      const updatedLoan = this.getLoanById(loan.id, params.repaymentDate);
-      const txnRow = this.db
-        .prepare('SELECT * FROM loan_transactions WHERE id = ?')
-        .get(txnId) as Record<string, unknown>;
+      const updatedLoan = (await this.getLoanById(loan.id, params.repaymentDate));
+      const txnRow = (await this.execDb.get('SELECT * FROM loan_transactions WHERE id = ?', txnId)) as Record<string, unknown>;
 
       return {
         loan: updatedLoan,
         transaction: this.mapLoanTransactionRow(txnRow),
       };
-    });
-
-    return tx();
+    })
+    );
   }
 
-  public listLoans(farmerId?: string, asOfDate = getTodayIST()): LoanRecord[] {
+  public async listLoans(farmerId?: string, asOfDate = getTodayIST()): Promise<LoanRecord[]> {
     let sql = `SELECT id FROM loans`;
     const params: unknown[] = [];
     if (farmerId) {
@@ -4072,37 +3834,29 @@ export class CorePlatformService {
       params.push(farmerId);
     }
     sql += ` ORDER BY disbursement_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<{ id: string }>;
-    return rows.map((r) => this.getLoanById(r.id, asOfDate));
+    const rows = (await this.execDb.all(sql, ...params)) as Array<{ id: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getLoanById(r.id, asOfDate)));
   }
 
-  public getLoanById(loanId: string, asOfDate = getTodayIST()): LoanRecord {
-    const r = this.db
-      .prepare(
-        `
+  public async getLoanById(loanId: string, asOfDate = getTodayIST()): Promise<LoanRecord> {
+    const r = (await this.execDb.get(`
       SELECT l.*, p.party_code as farmer_code, p.name as farmer_name, p.village as farmer_village
       FROM loans l
       JOIN parties p ON p.id = l.farmer_id
       WHERE l.id = ? OR l.loan_no = ?
-    `
-      )
-      .get(loanId, loanId) as Record<string, unknown> | undefined;
+    `, loanId, loanId)) as Record<string, unknown> | undefined;
 
     if (!r) {
       throw new Error(`Loan not found: ${loanId}`);
     }
 
-    const settings = this.getCompanySettings();
-    const repaymentRows = this.db
-      .prepare(
-        `
+    const settings = (await this.getCompanySettings());
+    const repaymentRows = (await this.execDb.all(`
       SELECT transaction_date, total_amount_paise
       FROM loan_transactions
       WHERE loan_id = ? AND txn_type IN ('REPAYMENT', 'PATTI_RECOVERY')
       ORDER BY transaction_date ASC, created_at ASC
-    `
-      )
-      .all(r.id) as Array<{ transaction_date: string; total_amount_paise: number }>;
+    `, r.id)) as Array<{ transaction_date: string; total_amount_paise: number }>;
 
     const disbursementDate = String(r.disbursement_date);
     const calcEndDate = asOfDate >= disbursementDate ? asOfDate : disbursementDate;
@@ -4158,7 +3912,7 @@ export class CorePlatformService {
     };
   }
 
-  public listLoanTransactions(loanId?: string): LoanTransactionRecord[] {
+  public async listLoanTransactions(loanId?: string): Promise<LoanTransactionRecord[]> {
     let sql = `SELECT * FROM loan_transactions`;
     const params: unknown[] = [];
     if (loanId) {
@@ -4166,7 +3920,7 @@ export class CorePlatformService {
       params.push(loanId);
     }
     sql += ` ORDER BY transaction_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>;
+    const rows = (await this.execDb.all(sql, ...params)) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapLoanTransactionRow(r));
   }
 
@@ -4268,7 +4022,7 @@ export class CorePlatformService {
    *   unrecovered loan balance when deductions + loan due exceed gross crop value (AT-08)
    * - Posts balanced Central Khata Book journal entry and Stock Movements in one ACID transaction
    */
-  public createFarmerPatti(params: {
+  public async createFarmerPatti(params: {
     pattiDate?: string;
     farmerId: string;
     ownershipMode?: StockOwnershipType;
@@ -4290,7 +4044,7 @@ export class CorePlatformService {
     notes?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): FarmerPattiRecord {
+  }): Promise<FarmerPattiRecord> {
     this.requirePermission(params.actor, PermissionKey.CREATE_TRADING_BILLS);
 
     if (!params.farmerId) {
@@ -4305,22 +4059,19 @@ export class CorePlatformService {
       params.idempotencyKey?.trim() ||
       `FP-${params.farmerId}-${pattiDate}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
 
-    const existing = this.db
-      .prepare('SELECT id FROM farmer_pattis WHERE idempotency_key = ?')
-      .get(idempotencyKey) as { id: string } | undefined;
+    const existing = (await this.execDb.get('SELECT id FROM farmer_pattis WHERE idempotency_key = ?', idempotencyKey)) as { id: string } | undefined;
     if (existing) {
-      return this.getFarmerPattiById(existing.id);
+      return (await this.getFarmerPattiById(existing.id));
     }
 
-    const tx = this.db.transaction(() => {
-      const farmerRow = this.db
-        .prepare('SELECT * FROM parties WHERE id = ?')
-        .get(params.farmerId) as Record<string, unknown> | undefined;
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const farmerRow = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.farmerId)) as Record<string, unknown> | undefined;
       if (!farmerRow) {
         throw new Error(`Farmer not found: ${params.farmerId}`);
       }
 
-      const settings = this.getCompanySettings();
+      const settings = (await this.getCompanySettings());
       const ownershipMode: StockOwnershipType =
         params.ownershipMode === 'SGT_OWNED' ? 'SGT_OWNED' : 'FARMER_AGENCY';
 
@@ -4341,10 +4092,8 @@ export class CorePlatformService {
         grossAmountPaise: number;
       }> = [];
 
-      params.items.forEach((rawItem, idx) => {
-        const cmdRow = this.db
-          .prepare('SELECT * FROM commodities WHERE id = ?')
-          .get(rawItem.commodityId) as Record<string, unknown> | undefined;
+      for (const [idx, rawItem] of params.items.entries()) {
+        const cmdRow = (await this.execDb.get('SELECT * FROM commodities WHERE id = ?', rawItem.commodityId)) as Record<string, unknown> | undefined;
         if (!cmdRow) {
           throw new Error(`Commodity not found for line ${idx + 1}: ${rawItem.commodityId}`);
         }
@@ -4386,7 +4135,7 @@ export class CorePlatformService {
           ratePerQuintalPaise,
           grossAmountPaise,
         });
-      });
+      }
 
       const commissionRateBps =
         params.commissionRateBps !== undefined
@@ -4432,9 +4181,9 @@ export class CorePlatformService {
       // Loan Recovery & Shortfall Carry-Forward (AT-08)
       let activeLoan: LoanRecord | null = null;
       if (params.linkedLoanId) {
-        activeLoan = this.getLoanById(params.linkedLoanId, pattiDate);
+        activeLoan = (await this.getLoanById(params.linkedLoanId, pattiDate));
       } else if (params.recoverLoanInPatti || (params.loanRecoveryOverridePaise ?? 0) > 0) {
-        const farmerLoans = this.listLoans(params.farmerId, pattiDate).filter(
+        const farmerLoans = (await this.listLoans(params.farmerId, pattiDate)).filter(
           (l) => l.status === 'ACTIVE' && l.totalOutstandingAsOfTodayPaise > 0
         );
         if (farmerLoans.length > 0) {
@@ -4534,13 +4283,13 @@ export class CorePlatformService {
       const balancePayablePaise = Math.max(0, netPayablePaise - amountPaidNowPaise);
 
       const pattiId = `FP-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      const pattiDoc = this.allocateDocumentNumber({
+      const pattiDoc = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.FARMER_PATTI,
         referenceEntityId: pattiId,
         transactionDate: pattiDate,
         idempotencyKey: `NUM-${idempotencyKey}`,
         actor: params.actor,
-      });
+      }));
 
       // Build balanced Double-Entry Khata lines
       const debitAccountCode = ownershipMode === 'SGT_OWNED' ? '5001' : '1101';
@@ -4634,7 +4383,7 @@ export class CorePlatformService {
         });
       }
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: pattiDate,
         sourceType: 'FARMER_PATTI',
         sourceId: pattiDoc.formattedNumber,
@@ -4642,7 +4391,7 @@ export class CorePlatformService {
         narration: `Farmer Patti ${pattiDoc.formattedNumber} for ${String(farmerRow.name)} (${String(farmerRow.party_code)})`,
         lines: khataLines,
         actor: params.actor,
-      });
+      }));
 
       const nowIso = new Date().toISOString();
 
@@ -4653,29 +4402,20 @@ export class CorePlatformService {
         const newInterestPaid = activeLoan.interestPaidPaise + loanInterestRecoveredPaise;
         const nextLoanStatus = carryForwardLoanBalancePaise === 0 ? 'CLOSED' : 'ACTIVE';
 
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           UPDATE loans
           SET principal_repaid_paise = ?, interest_paid_paise = ?, status = ?
           WHERE id = ?
-        `
-          )
-          .run(newPrincipalRepaid, newInterestPaid, nextLoanStatus, activeLoan.id);
+        `, newPrincipalRepaid, newInterestPaid, nextLoanStatus, activeLoan.id));
 
         const ltxId = `LTX-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO loan_transactions (
             id, loan_id, txn_no, transaction_date, txn_type, total_amount_paise,
             principal_component_paise, interest_component_paise, payment_mode,
             bank_account_id, reference_no, journal_entry_id, notes, created_by, created_at
           ) VALUES (?, ?, ?, ?, 'PATTI_RECOVERY', ?, ?, ?, 'CASH', NULL, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            ltxId,
+        `, ltxId,
             activeLoan.id,
             pattiDoc.formattedNumber,
             pattiDate,
@@ -4686,14 +4426,11 @@ export class CorePlatformService {
             je.id,
             `Recovered in Farmer Patti ${pattiDoc.formattedNumber}. Carry-forward balance: ₹${(carryForwardLoanBalancePaise / 100).toFixed(2)}`,
             params.actor.fullName,
-            nowIso
-          );
+            nowIso));
       }
 
       // Insert Farmer Patti header
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO farmer_pattis (
           id, patti_no, patti_date, farmer_id, ownership_mode, vehicle_no,
           total_bags, total_net_weight_grams, gross_crop_amount_paise,
@@ -4706,10 +4443,7 @@ export class CorePlatformService {
           payment_mode, bank_account_id, amount_paid_now_paise, balance_payable_paise,
           journal_entry_id, idempotency_key, notes, created_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          pattiId,
+      `, pattiId,
           pattiDoc.formattedNumber,
           pattiDate,
           params.farmerId,
@@ -4742,23 +4476,17 @@ export class CorePlatformService {
           idempotencyKey,
           (params.notes || '').trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
       // Insert Farmer Patti line items & Stock Movements
       for (const item of preparedItems) {
         const lineId = `FPI-${pattiId}-${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO farmer_patti_items (
             id, patti_id, line_no, commodity_id, bags, gross_weight_grams,
             tare_weight_grams, moisture_pct, net_weight_grams, rate_per_quintal_paise, gross_amount_paise
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            lineId,
+        `, lineId,
             pattiId,
             item.lineNo,
             item.commodityId,
@@ -4768,14 +4496,11 @@ export class CorePlatformService {
             item.moisturePct,
             item.netWeightGrams,
             item.ratePerQuintalPaise,
-            item.grossAmountPaise
-          );
+            item.grossAmountPaise));
 
         const movId = `MOV-FP-${pattiId}-${item.lineNo}`;
         const movNo = `${pattiDoc.formattedNumber}-L${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO stock_movements (
             id, movement_no, commodity_id, transaction_date, direction, ownership_type,
             bags_delta, weight_grams_delta, gross_weight_grams, tare_weight_grams, moisture_pct,
@@ -4783,10 +4508,7 @@ export class CorePlatformService {
             settlement_mode, bank_account_id, journal_entry_id, reference_bill_no, vehicle_no,
             reason, approved_by, idempotency_key, created_by, created_at
           ) VALUES (?, ?, ?, ?, 'GOODS_IN', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            movId,
+        `, movId,
             movNo,
             item.commodityId,
             pattiDate,
@@ -4813,11 +4535,10 @@ export class CorePlatformService {
             params.actor.fullName,
             `MOV-${idempotencyKey}-${item.lineNo}`,
             params.actor.fullName,
-            nowIso
-          );
+            nowIso));
       }
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'FARMER_PATTI',
         entityId: pattiId,
         action: 'CREATE_FARMER_PATTI',
@@ -4833,15 +4554,14 @@ export class CorePlatformService {
         reason: `Settled Farmer Patti ${pattiDoc.formattedNumber}`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getFarmerPattiById(pattiId);
-    });
-
-    return tx();
+      return (await this.getFarmerPattiById(pattiId));
+    })
+    );
   }
 
-  public listFarmerPattis(farmerId?: string): FarmerPattiRecord[] {
+  public async listFarmerPattis(farmerId?: string): Promise<FarmerPattiRecord[]> {
     let sql = `SELECT id FROM farmer_pattis`;
     const params: unknown[] = [];
     if (farmerId) {
@@ -4849,38 +4569,30 @@ export class CorePlatformService {
       params.push(farmerId);
     }
     sql += ` ORDER BY patti_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<{ id: string }>;
-    return rows.map((r) => this.getFarmerPattiById(r.id));
+    const rows = (await this.execDb.all(sql, ...params)) as Array<{ id: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getFarmerPattiById(r.id)));
   }
 
-  public getFarmerPattiById(pattiId: string): FarmerPattiRecord {
-    const r = this.db
-      .prepare(
-        `
+  public async getFarmerPattiById(pattiId: string): Promise<FarmerPattiRecord> {
+    const r = (await this.execDb.get(`
       SELECT fp.*, p.party_code as farmer_code, p.name as farmer_name,
              p.village as farmer_village, p.phone_primary as farmer_phone
       FROM farmer_pattis fp
       JOIN parties p ON p.id = fp.farmer_id
       WHERE fp.id = ? OR fp.patti_no = ?
-    `
-      )
-      .get(pattiId, pattiId) as Record<string, unknown> | undefined;
+    `, pattiId, pattiId)) as Record<string, unknown> | undefined;
 
     if (!r) {
       throw new Error(`Farmer Patti not found: ${pattiId}`);
     }
 
-    const itemRows = this.db
-      .prepare(
-        `
+    const itemRows = (await this.execDb.all(`
       SELECT fpi.*, c.code as commodity_code, c.name_en as commodity_name_en, c.name_kn as commodity_name_kn
       FROM farmer_patti_items fpi
       JOIN commodities c ON c.id = fpi.commodity_id
       WHERE fpi.patti_id = ?
       ORDER BY fpi.line_no ASC
-    `
-      )
-      .all(r.id) as Array<Record<string, unknown>>;
+    `, r.id)) as Array<Record<string, unknown>>;
 
     return {
       id: String(r.id),
@@ -4947,7 +4659,7 @@ export class CorePlatformService {
    * - Updates Farmer Ledger (Account 2001), Cash/Bank Account (1001/1002), and patti balances
    * - Generates a structured FarmerDirectSettlementReceipt
    */
-  public settleFarmerPattisDirect(params: {
+  public async settleFarmerPattisDirect(params: {
     farmerId: string;
     pattiIds: string[];
     settlementDate?: string;
@@ -4957,10 +4669,10 @@ export class CorePlatformService {
     idempotencyKey?: string;
     notes?: string;
     actor: UserProfile;
-  }): {
+  }): Promise<{
     receipt: FarmerDirectSettlementReceipt;
     updatedPattis: FarmerPattiRecord[];
-  } {
+  }> {
     this.requirePermission(params.actor, PermissionKey.CREATE_TRADING_BILLS);
 
     if (!params.farmerId) {
@@ -4979,24 +4691,21 @@ export class CorePlatformService {
       params.idempotencyKey?.trim() ||
       `FSR-${params.farmerId}-${uniquePattiIds.sort().join('-')}-${settlementDate}`;
 
-    const existingJe = this.db
-      .prepare('SELECT id FROM journal_entries WHERE idempotency_key = ?')
-      .get(`JE-FSR-${idempotencyKey}`) as { id: string } | undefined;
+    const existingJe = (await this.execDb.get('SELECT id FROM journal_entries WHERE idempotency_key = ?', `JE-FSR-${idempotencyKey}`)) as { id: string } | undefined;
     if (existingJe) {
       throw new Error(
         'Duplicate settlement prevented: this Farmer Patti Direct Settlement has already been completed.'
       );
     }
 
-    const tx = this.db.transaction(() => {
-      const farmerRow = this.db
-        .prepare('SELECT * FROM parties WHERE id = ?')
-        .get(params.farmerId) as Record<string, unknown> | undefined;
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const farmerRow = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.farmerId)) as Record<string, unknown> | undefined;
       if (!farmerRow) {
         throw new Error(`Farmer not found: ${params.farmerId}`);
       }
 
-      const pattis = uniquePattiIds.map((pid) => this.getFarmerPattiById(pid));
+      const pattis = await Promise.all(uniquePattiIds.map(async (pid) => await this.getFarmerPattiById(pid)));
       for (const fp of pattis) {
         if (fp.farmerId !== params.farmerId) {
           throw new Error(
@@ -5060,7 +4769,7 @@ export class CorePlatformService {
       const creditAccountCode = paymentMode === 'BANK' ? '1002' : '1001';
       const creditCashDir: CashFlowDirection = paymentMode === 'BANK' ? 'BANK_OUT' : 'CASH_OUT';
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: settlementDate,
         sourceType: 'FARMER_PATTI',
         sourceId: receiptNo,
@@ -5090,7 +4799,7 @@ export class CorePlatformService {
           },
         ],
         actor: params.actor,
-      });
+      }));
 
       // Allocate settlement across selected pattis in order
       let remainingToAllocate = settlementAmountPaidPaise;
@@ -5106,13 +4815,9 @@ export class CorePlatformService {
               : 'CASH'
             : fp.paymentMode;
 
-        this.db
-          .prepare(
-            `UPDATE farmer_pattis
+        (await this.execDb.run(`UPDATE farmer_pattis
              SET amount_paid_now_paise = ?, balance_payable_paise = ?, payment_mode = ?, bank_account_id = COALESCE(?, bank_account_id)
-             WHERE id = ?`
-          )
-          .run(newPaid, newBal, nextMode, bankAccountId, fp.id);
+             WHERE id = ?`, newPaid, newBal, nextMode, bankAccountId, fp.id));
 
         remainingToAllocate -= allocateHere;
       }
@@ -5153,7 +4858,7 @@ export class CorePlatformService {
         createdAt: nowIso,
       };
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'FARMER_PATTI',
         entityId: receiptNo,
         action: 'DIRECT_SETTLE_FARMER_PATTI',
@@ -5161,13 +4866,12 @@ export class CorePlatformService {
         reason: params.notes?.trim() || `Direct Settlement ${receiptNo} for ${String(farmerRow.name)}`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      const updatedPattis = uniquePattiIds.map((pid) => this.getFarmerPattiById(pid));
+      const updatedPattis = await Promise.all(uniquePattiIds.map(async (pid) => await this.getFarmerPattiById(pid)));
       return { receipt, updatedPattis };
-    });
-
-    return tx();
+    })
+    );
   }
 
   /**
@@ -5177,7 +4881,7 @@ export class CorePlatformService {
    * - Enforces non-automatic GST (`DR-04`): GST is 0 unless `gstApplicable === true` on a line
    * - Posts balanced Khata Journal Entry and `GOODS_OUT` Stock Movements atomically
    */
-  public createKharidiPatti(params: {
+  public async createKharidiPatti(params: {
     invoiceDate?: string;
     buyerId: string;
     ownershipMode?: StockOwnershipType;
@@ -5195,7 +4899,7 @@ export class CorePlatformService {
     notes?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): KharidiPattiRecord {
+  }): Promise<KharidiPattiRecord> {
     this.requirePermission(params.actor, PermissionKey.CREATE_TRADING_BILLS);
 
     if (!params.buyerId) {
@@ -5210,17 +4914,14 @@ export class CorePlatformService {
       params.idempotencyKey?.trim() ||
       `KP-${params.buyerId}-${invoiceDate}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
 
-    const existing = this.db
-      .prepare('SELECT id FROM kharidi_pattis WHERE idempotency_key = ?')
-      .get(idempotencyKey) as { id: string } | undefined;
+    const existing = (await this.execDb.get('SELECT id FROM kharidi_pattis WHERE idempotency_key = ?', idempotencyKey)) as { id: string } | undefined;
     if (existing) {
-      return this.getKharidiPattiById(existing.id);
+      return (await this.getKharidiPattiById(existing.id));
     }
 
-    const tx = this.db.transaction(() => {
-      const buyerRow = this.db
-        .prepare('SELECT * FROM parties WHERE id = ?')
-        .get(params.buyerId) as Record<string, unknown> | undefined;
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const buyerRow = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.buyerId)) as Record<string, unknown> | undefined;
       if (!buyerRow) {
         throw new Error(`Buyer party not found: ${params.buyerId}`);
       }
@@ -5228,7 +4929,7 @@ export class CorePlatformService {
       const ownershipMode: StockOwnershipType =
         params.ownershipMode === 'FARMER_AGENCY' ? 'FARMER_AGENCY' : 'SGT_OWNED';
 
-      const currentStockStatuses = this.listCommodityStockStatus();
+      const currentStockStatuses = (await this.listCommodityStockStatus());
 
       let totalBags = 0;
       let totalNetWeightGrams = 0;
@@ -5250,10 +4951,8 @@ export class CorePlatformService {
         lineTotalPaise: number;
       }> = [];
 
-      params.items.forEach((rawItem, idx) => {
-        const cmdRow = this.db
-          .prepare('SELECT * FROM commodities WHERE id = ?')
-          .get(rawItem.commodityId) as Record<string, unknown> | undefined;
+      for (const [idx, rawItem] of params.items.entries()) {
+        const cmdRow = (await this.execDb.get('SELECT * FROM commodities WHERE id = ?', rawItem.commodityId)) as Record<string, unknown> | undefined;
         if (!cmdRow) {
           throw new Error(`Commodity not found for line ${idx + 1}: ${rawItem.commodityId}`);
         }
@@ -5319,7 +5018,7 @@ export class CorePlatformService {
           gstAmountPaise,
           lineTotalPaise,
         });
-      });
+      }
 
       const buyerCommissionBps = Math.max(0, Math.round(Number(params.buyerCommissionBps || 0)));
       const buyerCommissionPaise =
@@ -5365,13 +5064,13 @@ export class CorePlatformService {
       const balanceReceivablePaise = Math.max(0, netReceivablePaise - amountReceivedNowPaise);
 
       const kpId = `KP-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      const kpDoc = this.allocateDocumentNumber({
+      const kpDoc = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.KHARIDI_PATTI,
         referenceEntityId: kpId,
         transactionDate: invoiceDate,
         idempotencyKey: `NUM-${idempotencyKey}`,
         actor: params.actor,
-      });
+      }));
 
       const khataLines: JournalLineInput[] = [];
 
@@ -5452,7 +5151,7 @@ export class CorePlatformService {
         });
       }
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: invoiceDate,
         sourceType: 'KHARIDI_PATTI',
         sourceId: kpDoc.formattedNumber,
@@ -5460,13 +5159,11 @@ export class CorePlatformService {
         narration: `Buyer Kharidi Patti ${kpDoc.formattedNumber} to ${String(buyerRow.name)} (${String(buyerRow.party_code)})`,
         lines: khataLines,
         actor: params.actor,
-      });
+      }));
 
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO kharidi_pattis (
           id, invoice_no, invoice_date, buyer_id, ownership_mode,
           linked_farmer_patti_id, linked_farmer_id, vehicle_no,
@@ -5476,10 +5173,7 @@ export class CorePlatformService {
           payment_mode, bank_account_id, amount_received_now_paise, balance_receivable_paise,
           journal_entry_id, idempotency_key, notes, created_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          kpId,
+      `, kpId,
           kpDoc.formattedNumber,
           invoiceDate,
           params.buyerId,
@@ -5504,23 +5198,17 @@ export class CorePlatformService {
           idempotencyKey,
           (params.notes || '').trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
       for (const item of preparedItems) {
         const lineId = `KPI-${kpId}-${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO kharidi_patti_items (
             id, kharidi_patti_id, line_no, commodity_id, bags, net_weight_grams,
             rate_per_quintal_paise, base_amount_paise, gst_applicable,
             cgst_rate_bps, sgst_rate_bps, igst_rate_bps, gst_amount_paise, line_total_paise
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            lineId,
+        `, lineId,
             kpId,
             item.lineNo,
             item.commodityId,
@@ -5533,14 +5221,11 @@ export class CorePlatformService {
             item.sgstRateBps,
             item.igstRateBps,
             item.gstAmountPaise,
-            item.lineTotalPaise
-          );
+            item.lineTotalPaise));
 
         const movId = `MOV-KP-${kpId}-${item.lineNo}`;
         const movNo = `${kpDoc.formattedNumber}-L${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO stock_movements (
             id, movement_no, commodity_id, transaction_date, direction, ownership_type,
             bags_delta, weight_grams_delta, gross_weight_grams, tare_weight_grams, moisture_pct,
@@ -5548,10 +5233,7 @@ export class CorePlatformService {
             settlement_mode, bank_account_id, journal_entry_id, reference_bill_no, vehicle_no,
             reason, approved_by, idempotency_key, created_by, created_at
           ) VALUES (?, ?, ?, ?, 'GOODS_OUT', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            movId,
+        `, movId,
             movNo,
             item.commodityId,
             invoiceDate,
@@ -5577,11 +5259,10 @@ export class CorePlatformService {
             params.actor.fullName,
             `MOV-${idempotencyKey}-${item.lineNo}`,
             params.actor.fullName,
-            nowIso
-          );
+            nowIso));
       }
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'KHARIDI_PATTI',
         entityId: kpId,
         action: 'CREATE_KHARIDI_PATTI',
@@ -5595,15 +5276,14 @@ export class CorePlatformService {
         reason: `Issued Buyer Kharidi Patti ${kpDoc.formattedNumber}`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getKharidiPattiById(kpId);
-    });
-
-    return tx();
+      return (await this.getKharidiPattiById(kpId));
+    })
+    );
   }
 
-  public listKharidiPattis(buyerId?: string): KharidiPattiRecord[] {
+  public async listKharidiPattis(buyerId?: string): Promise<KharidiPattiRecord[]> {
     let sql = `SELECT id FROM kharidi_pattis`;
     const params: unknown[] = [];
     if (buyerId) {
@@ -5611,37 +5291,29 @@ export class CorePlatformService {
       params.push(buyerId);
     }
     sql += ` ORDER BY invoice_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<{ id: string }>;
-    return rows.map((r) => this.getKharidiPattiById(r.id));
+    const rows = (await this.execDb.all(sql, ...params)) as Array<{ id: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getKharidiPattiById(r.id)));
   }
 
-  public getKharidiPattiById(kpId: string): KharidiPattiRecord {
-    const r = this.db
-      .prepare(
-        `
+  public async getKharidiPattiById(kpId: string): Promise<KharidiPattiRecord> {
+    const r = (await this.execDb.get(`
       SELECT kp.*, p.party_code as buyer_code, p.name as buyer_name, p.gstin as buyer_gstin
       FROM kharidi_pattis kp
       JOIN parties p ON p.id = kp.buyer_id
       WHERE kp.id = ? OR kp.invoice_no = ?
-    `
-      )
-      .get(kpId, kpId) as Record<string, unknown> | undefined;
+    `, kpId, kpId)) as Record<string, unknown> | undefined;
 
     if (!r) {
       throw new Error(`Kharidi Patti not found: ${kpId}`);
     }
 
-    const itemRows = this.db
-      .prepare(
-        `
+    const itemRows = (await this.execDb.all(`
       SELECT kpi.*, c.code as commodity_code, c.name_en as commodity_name_en, c.name_kn as commodity_name_kn
       FROM kharidi_patti_items kpi
       JOIN commodities c ON c.id = kpi.commodity_id
       WHERE kpi.kharidi_patti_id = ?
       ORDER BY kpi.line_no ASC
-    `
-      )
-      .all(r.id) as Array<Record<string, unknown>>;
+    `, r.id)) as Array<Record<string, unknown>>;
 
     return {
       id: String(r.id),
@@ -5705,7 +5377,7 @@ export class CorePlatformService {
    * - Supports configurable mandi deductions (`niituFeePaise`, `tukadFeePaise`, `rmcFeePaise`, `vehicleRentPaise`, `handLoanAdvancePaise`)
    * - Posts balanced Double-Entry Khata Journal Entry atomically
    */
-  public createDalaliVikriPatti(params: {
+  public async createDalaliVikriPatti(params: {
     pattiDate?: string;
     farmerId: string;
     counterpartyBuyerId?: string | null;
@@ -5728,7 +5400,7 @@ export class CorePlatformService {
     notes?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): DalaliVikriPattiRecord {
+  }): Promise<DalaliVikriPattiRecord> {
     this.requirePermission(params.actor, PermissionKey.CREATE_TRADING_BILLS);
 
     if (!params.farmerId) {
@@ -5743,32 +5415,27 @@ export class CorePlatformService {
       params.idempotencyKey?.trim() ||
       `DV-${params.farmerId}-${pattiDate}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
 
-    const existing = this.db
-      .prepare('SELECT id FROM dalali_vikri_pattis WHERE idempotency_key = ?')
-      .get(idempotencyKey) as { id: string } | undefined;
+    const existing = (await this.execDb.get('SELECT id FROM dalali_vikri_pattis WHERE idempotency_key = ?', idempotencyKey)) as { id: string } | undefined;
     if (existing) {
-      return this.getDalaliVikriPattiById(existing.id);
+      return (await this.getDalaliVikriPattiById(existing.id));
     }
 
-    const tx = this.db.transaction(() => {
-      const farmerRow = this.db
-        .prepare('SELECT * FROM parties WHERE id = ?')
-        .get(params.farmerId) as Record<string, unknown> | undefined;
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const farmerRow = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.farmerId)) as Record<string, unknown> | undefined;
       if (!farmerRow) {
         throw new Error(`Farmer party not found: ${params.farmerId}`);
       }
 
       let counterpartyBuyerName = (params.counterpartyBuyerName || '').trim();
       if (params.counterpartyBuyerId) {
-        const buyerRow = this.db
-          .prepare('SELECT name FROM parties WHERE id = ?')
-          .get(params.counterpartyBuyerId) as { name: string } | undefined;
+        const buyerRow = (await this.execDb.get('SELECT name FROM parties WHERE id = ?', params.counterpartyBuyerId)) as { name: string } | undefined;
         if (buyerRow) {
           counterpartyBuyerName = buyerRow.name;
         }
       }
 
-      const settings = this.getCompanySettings();
+      const settings = (await this.getCompanySettings());
       let totalBags = 0;
       let totalAndiges = 0;
       let totalNetWeightGrams = 0;
@@ -5787,10 +5454,8 @@ export class CorePlatformService {
         grossAmountPaise: number;
       }> = [];
 
-      params.items.forEach((rawItem, idx) => {
-        const cmdRow = this.db
-          .prepare('SELECT * FROM commodities WHERE id = ?')
-          .get(rawItem.commodityId) as Record<string, unknown> | undefined;
+      for (const [idx, rawItem] of params.items.entries()) {
+        const cmdRow = (await this.execDb.get('SELECT * FROM commodities WHERE id = ?', rawItem.commodityId)) as Record<string, unknown> | undefined;
         if (!cmdRow) {
           throw new Error(`Commodity not found for line ${idx + 1}: ${rawItem.commodityId}`);
         }
@@ -5832,7 +5497,7 @@ export class CorePlatformService {
           ratePerQuintalPaise,
           grossAmountPaise,
         });
-      });
+      }
 
       const commissionRateBps =
         params.commissionRateBps !== undefined
@@ -5897,13 +5562,13 @@ export class CorePlatformService {
       const amountInWords = paiseToIndianWords(netPayablePaise);
 
       const dvId = `DV-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      const dvDoc = this.allocateDocumentNumber({
+      const dvDoc = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.DALALI_VIKRI,
         referenceEntityId: dvId,
         transactionDate: pattiDate,
         idempotencyKey: `NUM-${idempotencyKey}`,
         actor: params.actor,
-      });
+      }));
 
       const khataLines: JournalLineInput[] = [
         {
@@ -5978,7 +5643,7 @@ export class CorePlatformService {
         });
       }
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: pattiDate,
         sourceType: 'DALALI_VIKRI_PATTI',
         sourceId: dvDoc.formattedNumber,
@@ -5986,13 +5651,11 @@ export class CorePlatformService {
         narration: `Dalali Vikri Patti ${dvDoc.formattedNumber} for ${String(farmerRow.name)} (${String(farmerRow.party_code)})`,
         lines: khataLines,
         actor: params.actor,
-      });
+      }));
 
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO dalali_vikri_pattis (
           id, patti_no, patti_date, farmer_id, counterparty_buyer_id, counterparty_buyer_name,
           class_serial, vehicle_no, total_bags, total_andiges, total_net_weight_grams,
@@ -6003,10 +5666,7 @@ export class CorePlatformService {
           amount_paid_now_paise, balance_payable_paise, amount_in_words, status,
           journal_entry_id, idempotency_key, notes, created_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'FINALIZED', ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          dvId,
+      `, dvId,
           dvDoc.formattedNumber,
           pattiDate,
           params.farmerId,
@@ -6038,23 +5698,17 @@ export class CorePlatformService {
           idempotencyKey,
           (params.notes || '').trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
       for (const item of preparedItems) {
         const lineId = `DVI-${dvId}-${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO dalali_vikri_items (
             id, patti_id, line_no, commodity_id, bags, andiges,
             gross_weight_grams, tare_weight_grams, moisture_pct,
             net_weight_grams, rate_per_quintal_paise, gross_amount_paise
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            lineId,
+        `, lineId,
             dvId,
             item.lineNo,
             item.commodityId,
@@ -6065,15 +5719,12 @@ export class CorePlatformService {
             item.moisturePct,
             item.netWeightGrams,
             item.ratePerQuintalPaise,
-            item.grossAmountPaise
-          );
+            item.grossAmountPaise));
 
         // AT-07: Record strictly as FARMER_AGENCY so SGT owned stock is untouched
         const movId = `MOV-DV-${dvId}-${item.lineNo}`;
         const movNo = `${dvDoc.formattedNumber}-L${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO stock_movements (
             id, movement_no, commodity_id, transaction_date, direction, ownership_type,
             bags_delta, weight_grams_delta, gross_weight_grams, tare_weight_grams, moisture_pct,
@@ -6081,10 +5732,7 @@ export class CorePlatformService {
             settlement_mode, bank_account_id, journal_entry_id, reference_bill_no, vehicle_no,
             reason, approved_by, idempotency_key, created_by, created_at
           ) VALUES (?, ?, ?, ?, 'GOODS_IN', 'FARMER_AGENCY', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            movId,
+        `, movId,
             movNo,
             item.commodityId,
             pattiDate,
@@ -6110,11 +5758,10 @@ export class CorePlatformService {
             params.actor.fullName,
             `MOV-${idempotencyKey}-${item.lineNo}`,
             params.actor.fullName,
-            nowIso
-          );
+            nowIso));
       }
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'DALALI_VIKRI_PATTI',
         entityId: dvId,
         action: 'CREATE_DALALI_VIKRI_PATTI',
@@ -6128,15 +5775,14 @@ export class CorePlatformService {
         reason: `Created Dalali Vikri Patti ${dvDoc.formattedNumber}`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getDalaliVikriPattiById(dvId);
-    });
-
-    return tx();
+      return (await this.getDalaliVikriPattiById(dvId));
+    })
+    );
   }
 
-  public listDalaliVikriPattis(farmerId?: string): DalaliVikriPattiRecord[] {
+  public async listDalaliVikriPattis(farmerId?: string): Promise<DalaliVikriPattiRecord[]> {
     let sql = `SELECT id FROM dalali_vikri_pattis`;
     const params: unknown[] = [];
     if (farmerId) {
@@ -6144,38 +5790,30 @@ export class CorePlatformService {
       params.push(farmerId);
     }
     sql += ` ORDER BY patti_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<{ id: string }>;
-    return rows.map((r) => this.getDalaliVikriPattiById(r.id));
+    const rows = (await this.execDb.all(sql, ...params)) as Array<{ id: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getDalaliVikriPattiById(r.id)));
   }
 
-  public getDalaliVikriPattiById(pattiId: string): DalaliVikriPattiRecord {
-    const r = this.db
-      .prepare(
-        `
+  public async getDalaliVikriPattiById(pattiId: string): Promise<DalaliVikriPattiRecord> {
+    const r = (await this.execDb.get(`
       SELECT dv.*, p.party_code as farmer_code, p.name as farmer_name,
              p.village as farmer_village, p.phone_primary as farmer_phone
       FROM dalali_vikri_pattis dv
       JOIN parties p ON p.id = dv.farmer_id
       WHERE dv.id = ? OR dv.patti_no = ?
-    `
-      )
-      .get(pattiId, pattiId) as Record<string, unknown> | undefined;
+    `, pattiId, pattiId)) as Record<string, unknown> | undefined;
 
     if (!r) {
       throw new Error(`Dalali Vikri Patti not found: ${pattiId}`);
     }
 
-    const itemRows = this.db
-      .prepare(
-        `
+    const itemRows = (await this.execDb.all(`
       SELECT dvi.*, c.code as commodity_code, c.name_en as commodity_name_en, c.name_kn as commodity_name_kn
       FROM dalali_vikri_items dvi
       JOIN commodities c ON c.id = dvi.commodity_id
       WHERE dvi.patti_id = ?
       ORDER BY dvi.line_no ASC
-    `
-      )
-      .all(r.id) as Array<Record<string, unknown>>;
+    `, r.id)) as Array<Record<string, unknown>>;
 
     return {
       id: String(r.id),
@@ -6243,7 +5881,7 @@ export class CorePlatformService {
    * - Enforces non-automatic GST (`AT-11`): GST is ₹0 unless explicitly enabled on a line item
    * - Posts balanced Khata Journal Entry atomically
    */
-  public createDalaliKharidiPatti(params: {
+  public async createDalaliKharidiPatti(params: {
     pattiDate?: string;
     buyerId: string;
     linkedDalaliVikriId?: string | null;
@@ -6263,7 +5901,7 @@ export class CorePlatformService {
     notes?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): DalaliKharidiPattiRecord {
+  }): Promise<DalaliKharidiPattiRecord> {
     this.requirePermission(params.actor, PermissionKey.CREATE_TRADING_BILLS);
 
     if (!params.buyerId) {
@@ -6278,17 +5916,14 @@ export class CorePlatformService {
       params.idempotencyKey?.trim() ||
       `DK-${params.buyerId}-${pattiDate}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
 
-    const existing = this.db
-      .prepare('SELECT id FROM dalali_kharidi_pattis WHERE idempotency_key = ?')
-      .get(idempotencyKey) as { id: string } | undefined;
+    const existing = (await this.execDb.get('SELECT id FROM dalali_kharidi_pattis WHERE idempotency_key = ?', idempotencyKey)) as { id: string } | undefined;
     if (existing) {
-      return this.getDalaliKharidiPattiById(existing.id);
+      return (await this.getDalaliKharidiPattiById(existing.id));
     }
 
-    const tx = this.db.transaction(() => {
-      const buyerRow = this.db
-        .prepare('SELECT * FROM parties WHERE id = ?')
-        .get(params.buyerId) as Record<string, unknown> | undefined;
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const buyerRow = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.buyerId)) as Record<string, unknown> | undefined;
       if (!buyerRow) {
         throw new Error(`Buyer party not found: ${params.buyerId}`);
       }
@@ -6315,10 +5950,8 @@ export class CorePlatformService {
         lineTotalPaise: number;
       }> = [];
 
-      params.items.forEach((rawItem, idx) => {
-        const cmdRow = this.db
-          .prepare('SELECT * FROM commodities WHERE id = ?')
-          .get(rawItem.commodityId) as Record<string, unknown> | undefined;
+      for (const [idx, rawItem] of params.items.entries()) {
+        const cmdRow = (await this.execDb.get('SELECT * FROM commodities WHERE id = ?', rawItem.commodityId)) as Record<string, unknown> | undefined;
         if (!cmdRow) {
           throw new Error(`Commodity not found for line ${idx + 1}: ${rawItem.commodityId}`);
         }
@@ -6374,7 +6007,7 @@ export class CorePlatformService {
           gstAmountPaise,
           lineTotalPaise,
         });
-      });
+      }
 
       const commissionRateBps = Math.max(0, Math.round(Number(params.commissionRateBps || 0)));
       const commissionAmountPaise =
@@ -6419,13 +6052,13 @@ export class CorePlatformService {
       const amountInWords = paiseToIndianWords(netReceivablePaise);
 
       const dkId = `DK-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      const dkDoc = this.allocateDocumentNumber({
+      const dkDoc = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.DALALI_KHARIDI,
         referenceEntityId: dkId,
         transactionDate: pattiDate,
         idempotencyKey: `NUM-${idempotencyKey}`,
         actor: params.actor,
-      });
+      }));
 
       const khataLines: JournalLineInput[] = [];
 
@@ -6505,7 +6138,7 @@ export class CorePlatformService {
         });
       }
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: pattiDate,
         sourceType: 'DALALI_KHARIDI_PATTI',
         sourceId: dkDoc.formattedNumber,
@@ -6513,13 +6146,11 @@ export class CorePlatformService {
         narration: `Dalali Kharidi Patti ${dkDoc.formattedNumber} to ${String(buyerRow.name)} (${String(buyerRow.party_code)})`,
         lines: khataLines,
         actor: params.actor,
-      });
+      }));
 
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO dalali_kharidi_pattis (
           id, patti_no, patti_date, buyer_id, linked_dalali_vikri_id, linked_farmer_id,
           class_serial, vehicle_no, total_bags, total_andiges, total_net_weight_grams,
@@ -6529,10 +6160,7 @@ export class CorePlatformService {
           amount_received_now_paise, balance_receivable_paise, amount_in_words, status,
           journal_entry_id, idempotency_key, notes, created_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'FINALIZED', ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          dkId,
+      `, dkId,
           dkDoc.formattedNumber,
           pattiDate,
           params.buyerId,
@@ -6561,23 +6189,17 @@ export class CorePlatformService {
           idempotencyKey,
           (params.notes || '').trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
       for (const item of preparedItems) {
         const lineId = `DKI-${dkId}-${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO dalali_kharidi_items (
             id, patti_id, line_no, commodity_id, bags, andiges, net_weight_grams,
             rate_per_quintal_paise, base_amount_paise, gst_applicable,
             cgst_rate_bps, sgst_rate_bps, igst_rate_bps, gst_amount_paise, line_total_paise
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            lineId,
+        `, lineId,
             dkId,
             item.lineNo,
             item.commodityId,
@@ -6591,14 +6213,11 @@ export class CorePlatformService {
             item.sgstRateBps,
             item.igstRateBps,
             item.gstAmountPaise,
-            item.lineTotalPaise
-          );
+            item.lineTotalPaise));
 
         const movId = `MOV-DK-${dkId}-${item.lineNo}`;
         const movNo = `${dkDoc.formattedNumber}-L${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO stock_movements (
             id, movement_no, commodity_id, transaction_date, direction, ownership_type,
             bags_delta, weight_grams_delta, gross_weight_grams, tare_weight_grams, moisture_pct,
@@ -6606,10 +6225,7 @@ export class CorePlatformService {
             settlement_mode, bank_account_id, journal_entry_id, reference_bill_no, vehicle_no,
             reason, approved_by, idempotency_key, created_by, created_at
           ) VALUES (?, ?, ?, ?, 'GOODS_OUT', 'FARMER_AGENCY', ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            movId,
+        `, movId,
             movNo,
             item.commodityId,
             pattiDate,
@@ -6634,11 +6250,10 @@ export class CorePlatformService {
             params.actor.fullName,
             `MOV-${idempotencyKey}-${item.lineNo}`,
             params.actor.fullName,
-            nowIso
-          );
+            nowIso));
       }
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'DALALI_KHARIDI_PATTI',
         entityId: dkId,
         action: 'CREATE_DALALI_KHARIDI_PATTI',
@@ -6652,15 +6267,14 @@ export class CorePlatformService {
         reason: `Created Dalali Kharidi Patti ${dkDoc.formattedNumber}`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getDalaliKharidiPattiById(dkId);
-    });
-
-    return tx();
+      return (await this.getDalaliKharidiPattiById(dkId));
+    })
+    );
   }
 
-  public listDalaliKharidiPattis(buyerId?: string): DalaliKharidiPattiRecord[] {
+  public async listDalaliKharidiPattis(buyerId?: string): Promise<DalaliKharidiPattiRecord[]> {
     let sql = `SELECT id FROM dalali_kharidi_pattis`;
     const params: unknown[] = [];
     if (buyerId) {
@@ -6668,37 +6282,29 @@ export class CorePlatformService {
       params.push(buyerId);
     }
     sql += ` ORDER BY patti_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<{ id: string }>;
-    return rows.map((r) => this.getDalaliKharidiPattiById(r.id));
+    const rows = (await this.execDb.all(sql, ...params)) as Array<{ id: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getDalaliKharidiPattiById(r.id)));
   }
 
-  public getDalaliKharidiPattiById(pattiId: string): DalaliKharidiPattiRecord {
-    const r = this.db
-      .prepare(
-        `
+  public async getDalaliKharidiPattiById(pattiId: string): Promise<DalaliKharidiPattiRecord> {
+    const r = (await this.execDb.get(`
       SELECT dk.*, p.party_code as buyer_code, p.name as buyer_name, p.gstin as buyer_gstin
       FROM dalali_kharidi_pattis dk
       JOIN parties p ON p.id = dk.buyer_id
       WHERE dk.id = ? OR dk.patti_no = ?
-    `
-      )
-      .get(pattiId, pattiId) as Record<string, unknown> | undefined;
+    `, pattiId, pattiId)) as Record<string, unknown> | undefined;
 
     if (!r) {
       throw new Error(`Dalali Kharidi Patti not found: ${pattiId}`);
     }
 
-    const itemRows = this.db
-      .prepare(
-        `
+    const itemRows = (await this.execDb.all(`
       SELECT dki.*, c.code as commodity_code, c.name_en as commodity_name_en, c.name_kn as commodity_name_kn
       FROM dalali_kharidi_items dki
       JOIN commodities c ON c.id = dki.commodity_id
       WHERE dki.patti_id = ?
       ORDER BY dki.line_no ASC
-    `
-      )
-      .all(r.id) as Array<Record<string, unknown>>;
+    `, r.id)) as Array<Record<string, unknown>>;
 
     return {
       id: String(r.id),
@@ -6765,7 +6371,7 @@ export class CorePlatformService {
    * - Computes `amountInWords` (`paiseToIndianWords`)
    * - Posts balanced Khata Journal Entry and Stock Movements atomically
    */
-  public createCashCreditBill(params: {
+  public async createCashCreditBill(params: {
     billDate?: string;
     billKind?: 'CASH_BILL' | 'CREDIT_BILL';
     buyerId: string;
@@ -6785,7 +6391,7 @@ export class CorePlatformService {
     notes?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): CashCreditBillRecord {
+  }): Promise<CashCreditBillRecord> {
     this.requirePermission(params.actor, PermissionKey.CREATE_TRADING_BILLS);
 
     if (!params.buyerId) {
@@ -6800,25 +6406,22 @@ export class CorePlatformService {
       params.idempotencyKey?.trim() ||
       `CB-${params.buyerId}-${billDate}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`;
 
-    const existing = this.db
-      .prepare('SELECT id FROM cash_credit_bills WHERE idempotency_key = ?')
-      .get(idempotencyKey) as { id: string } | undefined;
+    const existing = (await this.execDb.get('SELECT id FROM cash_credit_bills WHERE idempotency_key = ?', idempotencyKey)) as { id: string } | undefined;
     if (existing) {
-      return this.getCashCreditBillById(existing.id);
+      return (await this.getCashCreditBillById(existing.id));
     }
 
-    const tx = this.db.transaction(() => {
-      const buyerRow = this.db
-        .prepare('SELECT * FROM parties WHERE id = ?')
-        .get(params.buyerId) as Record<string, unknown> | undefined;
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const buyerRow = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.buyerId)) as Record<string, unknown> | undefined;
       if (!buyerRow) {
         throw new Error(`Buyer party not found: ${params.buyerId}`);
       }
 
-      const settings = this.getCompanySettings();
+      const settings = (await this.getCompanySettings());
       const ownershipMode: StockOwnershipType =
         params.ownershipMode === 'FARMER_AGENCY' ? 'FARMER_AGENCY' : 'SGT_OWNED';
-      const currentStockStatuses = this.listCommodityStockStatus();
+      const currentStockStatuses = (await this.listCommodityStockStatus());
 
       let totalBags = 0;
       let totalAndiges = 0;
@@ -6849,10 +6452,8 @@ export class CorePlatformService {
         lineTotalPaise: number;
       }> = [];
 
-      params.items.forEach((rawItem, idx) => {
-        const cmdRow = this.db
-          .prepare('SELECT * FROM commodities WHERE id = ?')
-          .get(rawItem.commodityId) as Record<string, unknown> | undefined;
+      for (const [idx, rawItem] of params.items.entries()) {
+        const cmdRow = (await this.execDb.get('SELECT * FROM commodities WHERE id = ?', rawItem.commodityId)) as Record<string, unknown> | undefined;
         if (!cmdRow) {
           throw new Error(`Commodity not found for line ${idx + 1}: ${rawItem.commodityId}`);
         }
@@ -6935,7 +6536,7 @@ export class CorePlatformService {
           gstAmountPaise,
           lineTotalPaise,
         });
-      });
+      }
 
       const commissionPaise = Math.max(0, Math.round(Number(params.commissionPaise || 0)));
       const hamaliPackingPaise = Math.max(0, Math.round(Number(params.hamaliPackingPaise || 0)));
@@ -6998,13 +6599,13 @@ export class CorePlatformService {
       };
 
       const cbId = `CB-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      const cbDoc = this.allocateDocumentNumber({
+      const cbDoc = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.CASH_CREDIT_BILL,
         referenceEntityId: cbId,
         transactionDate: billDate,
         idempotencyKey: `NUM-${idempotencyKey}`,
         actor: params.actor,
-      });
+      }));
 
       const khataLines: JournalLineInput[] = [];
 
@@ -7085,7 +6686,7 @@ export class CorePlatformService {
         });
       }
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: billDate,
         sourceType: 'CASH_CREDIT_BILL',
         sourceId: cbDoc.formattedNumber,
@@ -7093,13 +6694,11 @@ export class CorePlatformService {
         narration: `${billKind.replace('_', ' ')} ${cbDoc.formattedNumber} to ${String(buyerRow.name)} (${String(buyerRow.party_code)})`,
         lines: khataLines,
         actor: params.actor,
-      });
+      }));
 
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         INSERT INTO cash_credit_bills (
           id, bill_no, bill_date, bill_kind, buyer_id, ownership_mode, class_serial,
           lorry_owner_name, driver_name, driver_license_no, driver_phone, vehicle_no,
@@ -7112,10 +6711,7 @@ export class CorePlatformService {
           amount_received_now_paise, balance_receivable_paise, status,
           journal_entry_id, idempotency_key, notes, created_by, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'FINALIZED', ?, ?, ?, ?, ?)
-      `
-        )
-        .run(
-          cbId,
+      `, cbId,
           cbDoc.formattedNumber,
           billDate,
           billKind,
@@ -7155,14 +6751,11 @@ export class CorePlatformService {
           idempotencyKey,
           (params.notes || '').trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
       for (const item of preparedItems) {
         const lineId = `CBI-${cbId}-${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO cash_credit_bill_items (
             id, bill_id, line_no, commodity_id, hsn_code, bags, andiges, net_weight_grams,
             rate_per_quintal_paise, base_amount_paise, gst_applicable,
@@ -7170,10 +6763,7 @@ export class CorePlatformService {
             cgst_amount_paise, sgst_amount_paise, igst_amount_paise,
             gst_amount_paise, line_total_paise
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            lineId,
+        `, lineId,
             cbId,
             item.lineNo,
             item.commodityId,
@@ -7191,14 +6781,11 @@ export class CorePlatformService {
             item.sgstAmountPaise,
             item.igstAmountPaise,
             item.gstAmountPaise,
-            item.lineTotalPaise
-          );
+            item.lineTotalPaise));
 
         const movId = `MOV-CB-${cbId}-${item.lineNo}`;
         const movNo = `${cbDoc.formattedNumber}-L${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO stock_movements (
             id, movement_no, commodity_id, transaction_date, direction, ownership_type,
             bags_delta, weight_grams_delta, gross_weight_grams, tare_weight_grams, moisture_pct,
@@ -7206,10 +6793,7 @@ export class CorePlatformService {
             settlement_mode, bank_account_id, journal_entry_id, reference_bill_no, vehicle_no,
             reason, approved_by, idempotency_key, created_by, created_at
           ) VALUES (?, ?, ?, ?, 'GOODS_OUT', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            movId,
+        `, movId,
             movNo,
             item.commodityId,
             billDate,
@@ -7235,11 +6819,10 @@ export class CorePlatformService {
             params.actor.fullName,
             `MOV-${idempotencyKey}-${item.lineNo}`,
             params.actor.fullName,
-            nowIso
-          );
+            nowIso));
       }
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'CASH_CREDIT_BILL',
         entityId: cbId,
         action: 'CREATE_CASH_CREDIT_BILL',
@@ -7255,12 +6838,11 @@ export class CorePlatformService {
         reason: `Issued ${billKind.replace('_', ' ')} ${cbDoc.formattedNumber}`,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getCashCreditBillById(cbId);
-    });
-
-    return tx();
+      return (await this.getCashCreditBillById(cbId));
+    })
+    );
   }
 
   /**
@@ -7269,12 +6851,12 @@ export class CorePlatformService {
    * - Preserves original bill row (`status = 'REVERSED'`), assigns Credit Note No (`CN-<billNo>`)
    * - Reverses the Khata Journal Entry and restores commodity stock via offsetting Stock Movements
    */
-  public reverseCashCreditBill(params: {
+  public async reverseCashCreditBill(params: {
     billId: string;
     reversalDate?: string;
     reason: string;
     actor: UserProfile;
-  }): CashCreditBillRecord {
+  }): Promise<CashCreditBillRecord> {
     this.requirePermission(params.actor, PermissionKey.APPROVE_CORRECTIONS);
     if (!params.reason || params.reason.trim().length < 3) {
       throw new Error('A clear audit reason is mandatory to issue a Credit Note / reverse a finalized bill.');
@@ -7282,25 +6864,24 @@ export class CorePlatformService {
 
     const reversalDate = params.reversalDate?.trim() || getTodayIST();
 
-    const tx = this.db.transaction(() => {
-      const bill = this.getCashCreditBillById(params.billId);
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
+      const bill = (await this.getCashCreditBillById(params.billId));
       if (bill.status === 'REVERSED') {
         throw new Error(`Cash/Credit Bill ${bill.billNo} has already been reversed (${bill.creditNoteNo}).`);
       }
 
-      const reversalJe = this.reverseJournalEntry({
+      const reversalJe = (await this.reverseJournalEntry({
         entryId: bill.journalEntryId,
         reversalDate,
         reason: `Credit Note / Reversal of ${bill.billNo}: ${params.reason.trim()}`,
         actor: params.actor,
-      });
+      }));
 
       const creditNoteNo = `CN-${bill.billNo}`;
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `
+      (await this.execDb.run(`
         UPDATE cash_credit_bills
         SET status = 'REVERSED',
             reversal_reason = ?,
@@ -7309,23 +6890,17 @@ export class CorePlatformService {
             credit_note_no = ?,
             balance_receivable_paise = 0
         WHERE id = ?
-      `
-        )
-        .run(
-          params.reason.trim(),
+      `, params.reason.trim(),
           reversalDate,
           reversalJe.id,
           creditNoteNo,
-          bill.id
-        );
+          bill.id));
 
       // Restore stock quantities with offsetting GOODS_IN movements
       for (const item of bill.items) {
         const revMovId = `MOV-REV-${bill.id}-${item.lineNo}`;
         const revMovNo = `${creditNoteNo}-L${item.lineNo}`;
-        this.db
-          .prepare(
-            `
+        (await this.execDb.run(`
           INSERT INTO stock_movements (
             id, movement_no, commodity_id, transaction_date, direction, ownership_type,
             bags_delta, weight_grams_delta, gross_weight_grams, tare_weight_grams, moisture_pct,
@@ -7333,10 +6908,7 @@ export class CorePlatformService {
             settlement_mode, bank_account_id, journal_entry_id, reference_bill_no, vehicle_no,
             reason, approved_by, idempotency_key, created_by, created_at
           ) VALUES (?, ?, ?, ?, 'GOODS_IN', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, 'CREDIT', NULL, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-          )
-          .run(
-            revMovId,
+        `, revMovId,
             revMovNo,
             item.commodityId,
             reversalDate,
@@ -7356,11 +6928,10 @@ export class CorePlatformService {
             params.actor.fullName,
             `REV-MOV-${bill.id}-${item.lineNo}`,
             params.actor.fullName,
-            nowIso
-          );
+            nowIso));
       }
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'CASH_CREDIT_BILL',
         entityId: bill.id,
         action: 'REVERSE_CASH_CREDIT_BILL',
@@ -7379,15 +6950,14 @@ export class CorePlatformService {
         reason: params.reason.trim(),
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getCashCreditBillById(bill.id);
-    });
-
-    return tx();
+      return (await this.getCashCreditBillById(bill.id));
+    })
+    );
   }
 
-  public listCashCreditBills(buyerId?: string): CashCreditBillRecord[] {
+  public async listCashCreditBills(buyerId?: string): Promise<CashCreditBillRecord[]> {
     let sql = `SELECT id FROM cash_credit_bills`;
     const params: unknown[] = [];
     if (buyerId) {
@@ -7395,38 +6965,30 @@ export class CorePlatformService {
       params.push(buyerId);
     }
     sql += ` ORDER BY bill_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<{ id: string }>;
-    return rows.map((r) => this.getCashCreditBillById(r.id));
+    const rows = (await this.execDb.all(sql, ...params)) as Array<{ id: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getCashCreditBillById(r.id)));
   }
 
-  public getCashCreditBillById(billId: string): CashCreditBillRecord {
-    const r = this.db
-      .prepare(
-        `
+  public async getCashCreditBillById(billId: string): Promise<CashCreditBillRecord> {
+    const r = (await this.execDb.get(`
       SELECT cb.*, p.party_code as buyer_code, p.name as buyer_name,
              p.gstin as buyer_gstin, p.address as buyer_address
       FROM cash_credit_bills cb
       JOIN parties p ON p.id = cb.buyer_id
       WHERE cb.id = ? OR cb.bill_no = ?
-    `
-      )
-      .get(billId, billId) as Record<string, unknown> | undefined;
+    `, billId, billId)) as Record<string, unknown> | undefined;
 
     if (!r) {
       throw new Error(`Cash/Credit Bill not found: ${billId}`);
     }
 
-    const itemRows = this.db
-      .prepare(
-        `
+    const itemRows = (await this.execDb.all(`
       SELECT cbi.*, c.code as commodity_code, c.name_en as commodity_name_en, c.name_kn as commodity_name_kn
       FROM cash_credit_bill_items cbi
       JOIN commodities c ON c.id = cbi.commodity_id
       WHERE cbi.bill_id = ?
       ORDER BY cbi.line_no ASC
-    `
-      )
-      .all(r.id) as Array<Record<string, unknown>>;
+    `, r.id)) as Array<Record<string, unknown>>;
 
     return {
       id: String(r.id),
@@ -7513,12 +7075,10 @@ export class CorePlatformService {
   // CHUNK 7: BUYER COLLECTION BOOK, EXPENSES/COMMITMENTS & TAX REGISTERS
   // ==========================================================================
 
-  public assertDayOpenForPosting(businessDate: string): void {
+  public async assertDayOpenForPosting(businessDate: string): Promise<void> {
     const cleanDate = (businessDate || '').trim();
     if (!cleanDate) return;
-    const row = this.db
-      .prepare('SELECT status FROM day_closes WHERE business_date = ?')
-      .get(cleanDate) as { status: string } | undefined;
+    const row = (await this.execDb.get('SELECT status FROM day_closes WHERE business_date = ?', cleanDate)) as { status: string } | undefined;
     if (row && row.status === 'CLOSED') {
       throw new Error(
         `DAY_CLOSED: Business date ${cleanDate} is closed and locked. Reopen the day with REOPEN_CLOSED_DAY permission before posting transactions.`
@@ -7531,7 +7091,7 @@ export class CorePlatformService {
    * Allocates against a Cash/Credit Bill, Kharidi Patti, Dalali Kharidi Patti, or On-Account,
    * updates remaining due on the invoice, and posts a balanced Journal Entry.
    */
-  public recordBuyerCollection(params: {
+  public async recordBuyerCollection(params: {
     receiptDate?: string;
     buyerId: string;
     targetBillType?: CollectionTargetBillType;
@@ -7544,7 +7104,7 @@ export class CorePlatformService {
     notes?: string;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): BuyerCollectionRecord {
+  }): Promise<BuyerCollectionRecord> {
     if (
       !params.actor.permissions.includes(PermissionKey.MANAGE_CASH_BANK) &&
       !params.actor.permissions.includes(PermissionKey.CREATE_TRADING_BILLS)
@@ -7554,20 +7114,19 @@ export class CorePlatformService {
       );
     }
 
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       const receiptDate = (params.receiptDate || getTodayIST()).trim();
-      this.assertDayOpenForPosting(receiptDate);
+      (await this.assertDayOpenForPosting(receiptDate));
 
       const idemKey = (
         params.idempotencyKey ||
         `COL-${params.buyerId}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
       ).trim();
 
-      const existing = this.db
-        .prepare('SELECT id FROM collections_receipts WHERE idempotency_key = ?')
-        .get(idemKey) as { id: string } | undefined;
+      const existing = (await this.execDb.get('SELECT id FROM collections_receipts WHERE idempotency_key = ?', idemKey)) as { id: string } | undefined;
       if (existing) {
-        return this.getBuyerCollectionById(existing.id);
+        return (await this.getBuyerCollectionById(existing.id));
       }
 
       const amountPaise = Math.round(Number(params.amountPaise || 0));
@@ -7578,9 +7137,7 @@ export class CorePlatformService {
         throw new Error('Collection receipt amount must be greater than ₹0.');
       }
 
-      const buyerRow = this.db
-        .prepare('SELECT id, party_code, name, phone_primary FROM parties WHERE id = ?')
-        .get(params.buyerId) as Record<string, unknown> | undefined;
+      const buyerRow = (await this.execDb.get('SELECT id, party_code, name, phone_primary FROM parties WHERE id = ?', params.buyerId)) as Record<string, unknown> | undefined;
       if (!buyerRow) {
         throw new Error(`Buyer party not found: ${params.buyerId}`);
       }
@@ -7592,7 +7149,7 @@ export class CorePlatformService {
       let billBalanceAfterPaise = 0;
 
       if (targetBillType === 'CASH_CREDIT_BILL' && targetBillId) {
-        const bill = this.getCashCreditBillById(targetBillId);
+        const bill = (await this.getCashCreditBillById(targetBillId));
         if (bill.status === 'REVERSED') {
           throw new Error(`Cannot collect against reversed Cash/Credit Bill ${bill.billNo}.`);
         }
@@ -7605,16 +7162,12 @@ export class CorePlatformService {
           );
         }
         billBalanceAfterPaise = billBalanceBeforePaise - totalSettledPaise;
-        this.db
-          .prepare(
-            `UPDATE cash_credit_bills
+        (await this.execDb.run(`UPDATE cash_credit_bills
              SET amount_received_now_paise = amount_received_now_paise + ?,
                  balance_receivable_paise = ?
-             WHERE id = ?`
-          )
-          .run(totalSettledPaise, billBalanceAfterPaise, bill.id);
+             WHERE id = ?`, totalSettledPaise, billBalanceAfterPaise, bill.id));
       } else if (targetBillType === 'KHARIDI_PATTI' && targetBillId) {
-        const kp = this.getKharidiPattiById(targetBillId);
+        const kp = (await this.getKharidiPattiById(targetBillId));
         targetBillId = kp.id;
         targetBillNo = kp.invoiceNo;
         billBalanceBeforePaise = kp.balanceReceivablePaise;
@@ -7624,16 +7177,12 @@ export class CorePlatformService {
           );
         }
         billBalanceAfterPaise = billBalanceBeforePaise - totalSettledPaise;
-        this.db
-          .prepare(
-            `UPDATE kharidi_pattis
+        (await this.execDb.run(`UPDATE kharidi_pattis
              SET amount_received_now_paise = amount_received_now_paise + ?,
                  balance_receivable_paise = ?
-             WHERE id = ?`
-          )
-          .run(totalSettledPaise, billBalanceAfterPaise, kp.id);
+             WHERE id = ?`, totalSettledPaise, billBalanceAfterPaise, kp.id));
       } else if (targetBillType === 'DALALI_KHARIDI_PATTI' && targetBillId) {
-        const dkp = this.getDalaliKharidiPattiById(targetBillId);
+        const dkp = (await this.getDalaliKharidiPattiById(targetBillId));
         targetBillId = dkp.id;
         targetBillNo = dkp.pattiNo;
         billBalanceBeforePaise = dkp.balanceReceivablePaise;
@@ -7643,24 +7192,20 @@ export class CorePlatformService {
           );
         }
         billBalanceAfterPaise = billBalanceBeforePaise - totalSettledPaise;
-        this.db
-          .prepare(
-            `UPDATE dalali_kharidi_pattis
+        (await this.execDb.run(`UPDATE dalali_kharidi_pattis
              SET amount_received_now_paise = amount_received_now_paise + ?,
                  balance_receivable_paise = ?
-             WHERE id = ?`
-          )
-          .run(totalSettledPaise, billBalanceAfterPaise, dkp.id);
+             WHERE id = ?`, totalSettledPaise, billBalanceAfterPaise, dkp.id));
       }
 
       const id = `COL-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      const issuedReceipt = this.allocateDocumentNumber({
+      const issuedReceipt = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.RECEIPT,
         referenceEntityId: id,
         transactionDate: receiptDate,
         idempotencyKey: `NUM-RC-${idemKey}`,
         actor: params.actor,
-      });
+      }));
 
       const paymentMode = params.paymentMode || 'CASH';
       const isCash = paymentMode === 'CASH';
@@ -7704,7 +7249,7 @@ export class CorePlatformService {
         }`,
       });
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: receiptDate,
         sourceType: 'BUYER_COLLECTION',
         sourceId: id,
@@ -7714,20 +7259,15 @@ export class CorePlatformService {
         )}${targetBillNo ? ` against ${targetBillNo}` : ''}`,
         lines: jeLines,
         actor: params.actor,
-      });
+      }));
 
       const nowIso = new Date().toISOString();
-      this.db
-        .prepare(
-          `INSERT INTO collections_receipts (
+      (await this.execDb.run(`INSERT INTO collections_receipts (
             id, receipt_no, receipt_date, buyer_id, target_bill_type, target_bill_id,
             target_bill_no, amount_paise, discount_allowed_paise, payment_mode,
             bank_account_id, reference_no, bill_balance_before_paise, bill_balance_after_paise,
             journal_entry_id, idempotency_key, notes, created_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          id,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, id,
           issuedReceipt.formattedNumber,
           receiptDate,
           params.buyerId,
@@ -7745,10 +7285,9 @@ export class CorePlatformService {
           idemKey,
           (params.notes || '').trim(),
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'BUYER_COLLECTION',
         entityId: id,
         action: 'CREATE_BUYER_COLLECTION',
@@ -7762,23 +7301,18 @@ export class CorePlatformService {
         },
         reason: `Recorded buyer collection receipt ${issuedReceipt.formattedNumber}`,
         actor: params.actor,
-      });
+      }));
 
-      return this.getBuyerCollectionById(id);
-    });
-
-    return tx();
+      return (await this.getBuyerCollectionById(id));
+    })
+    );
   }
 
-  public getBuyerCollectionById(id: string): BuyerCollectionRecord {
-    const r = this.db
-      .prepare(
-        `SELECT cr.*, p.party_code as buyer_code, p.name as buyer_name
+  public async getBuyerCollectionById(id: string): Promise<BuyerCollectionRecord> {
+    const r = (await this.execDb.get(`SELECT cr.*, p.party_code as buyer_code, p.name as buyer_name
          FROM collections_receipts cr
          JOIN parties p ON p.id = cr.buyer_id
-         WHERE cr.id = ? OR cr.receipt_no = ?`
-      )
-      .get(id, id) as Record<string, unknown> | undefined;
+         WHERE cr.id = ? OR cr.receipt_no = ?`, id, id)) as Record<string, unknown> | undefined;
     if (!r) {
       throw new Error(`Buyer Collection Receipt not found: ${id}`);
     }
@@ -7806,7 +7340,7 @@ export class CorePlatformService {
     };
   }
 
-  public listBuyerCollections(buyerId?: string): BuyerCollectionRecord[] {
+  public async listBuyerCollections(buyerId?: string): Promise<BuyerCollectionRecord[]> {
     let sql = `SELECT id FROM collections_receipts`;
     const params: unknown[] = [];
     if (buyerId) {
@@ -7814,14 +7348,14 @@ export class CorePlatformService {
       params.push(buyerId);
     }
     sql += ` ORDER BY receipt_date DESC, created_at DESC`;
-    const rows = this.db.prepare(sql).all(...params) as Array<{ id: string }>;
-    return rows.map((r) => this.getBuyerCollectionById(r.id));
+    const rows = (await this.execDb.all(sql, ...params)) as Array<{ id: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getBuyerCollectionById(r.id)));
   }
 
   /**
    * Record Operational Expense, Chit Fund, Insurance, Govt Fee, or Owner Capital/Drawings (SRS Sec 13.1-13.7, DR-12).
    */
-  public recordExpenseOrCommitment(params: {
+  public async recordExpenseOrCommitment(params: {
     voucherDate?: string;
     category: ExpenseCommitmentCategory;
     accountingClassification?: ExpenseAccountingClassification;
@@ -7836,23 +7370,22 @@ export class CorePlatformService {
     isRestrictedPersonal?: boolean;
     idempotencyKey?: string;
     actor: UserProfile;
-  }): ExpenseCommitmentRecord {
+  }): Promise<ExpenseCommitmentRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
 
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       const voucherDate = (params.voucherDate || getTodayIST()).trim();
-      this.assertDayOpenForPosting(voucherDate);
+      (await this.assertDayOpenForPosting(voucherDate));
 
       const idemKey = (
         params.idempotencyKey ||
         `EXP-${params.category}-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`
       ).trim();
 
-      const existing = this.db
-        .prepare('SELECT id FROM expenses_commitments WHERE idempotency_key = ?')
-        .get(idemKey) as { id: string } | undefined;
+      const existing = (await this.execDb.get('SELECT id FROM expenses_commitments WHERE idempotency_key = ?', idemKey)) as { id: string } | undefined;
       if (existing) {
-        return this.getExpenseCommitmentById(existing.id);
+        return (await this.getExpenseCommitmentById(existing.id));
       }
 
       const amountPaise = Math.round(Number(params.amountPaise || 0));
@@ -7885,13 +7418,13 @@ export class CorePlatformService {
           classification === 'OWNER_DRAWING');
 
       const id = `EXP-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-      const issuedVoucher = this.allocateDocumentNumber({
+      const issuedVoucher = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.EXPENSE,
         referenceEntityId: id,
         transactionDate: voucherDate,
         idempotencyKey: `NUM-EX-${idemKey}`,
         actor: params.actor,
-      });
+      }));
 
       const paymentMode = params.paymentMode || 'CASH';
       const isCash = paymentMode === 'CASH';
@@ -7956,7 +7489,7 @@ export class CorePlatformService {
         });
       }
 
-      const je = this.postJournalEntry({
+      const je = (await this.postJournalEntry({
         transactionDate: voucherDate,
         sourceType: 'EXPENSE_COMMITMENT',
         sourceId: id,
@@ -7966,21 +7499,16 @@ export class CorePlatformService {
         ).trim()}`,
         lines: jeLines,
         actor: params.actor,
-      });
+      }));
 
       const nowIso = new Date().toISOString();
-      this.db
-        .prepare(
-          `INSERT INTO expenses_commitments (
+      (await this.execDb.run(`INSERT INTO expenses_commitments (
             id, voucher_no, voucher_date, category, accounting_classification,
             payee_name, party_id, amount_paise, gst_amount_paise, total_amount_paise,
             payment_mode, bank_account_id, reference_no, description,
             is_restricted_personal, status, journal_entry_id, idempotency_key,
             created_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'FINALIZED', ?, ?, ?, ?)`
-        )
-        .run(
-          id,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'FINALIZED', ?, ?, ?, ?)`, id,
           issuedVoucher.formattedNumber,
           voucherDate,
           params.category,
@@ -7998,10 +7526,9 @@ export class CorePlatformService {
           je.id,
           idemKey,
           params.actor.fullName,
-          nowIso
-        );
+          nowIso));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'EXPENSE_COMMITMENT',
         entityId: id,
         action: 'CREATE_EXPENSE_VOUCHER',
@@ -8014,18 +7541,15 @@ export class CorePlatformService {
         },
         reason: `Recorded ${params.category} voucher ${issuedVoucher.formattedNumber}`,
         actor: params.actor,
-      });
+      }));
 
-      return this.getExpenseCommitmentById(id);
-    });
-
-    return tx();
+      return (await this.getExpenseCommitmentById(id));
+    })
+    );
   }
 
-  public getExpenseCommitmentById(id: string): ExpenseCommitmentRecord {
-    const r = this.db
-      .prepare('SELECT * FROM expenses_commitments WHERE id = ? OR voucher_no = ?')
-      .get(id, id) as Record<string, unknown> | undefined;
+  public async getExpenseCommitmentById(id: string): Promise<ExpenseCommitmentRecord> {
+    const r = (await this.execDb.get('SELECT * FROM expenses_commitments WHERE id = ? OR voucher_no = ?', id, id)) as Record<string, unknown> | undefined;
     if (!r) {
       throw new Error(`Expense/Commitment voucher not found: ${id}`);
     }
@@ -8056,11 +7580,9 @@ export class CorePlatformService {
     };
   }
 
-  public listExpensesAndCommitments(actor?: UserProfile): ExpenseCommitmentRecord[] {
-    const rows = this.db
-      .prepare('SELECT id FROM expenses_commitments ORDER BY voucher_date DESC, created_at DESC')
-      .all() as Array<{ id: string }>;
-    const all = rows.map((r) => this.getExpenseCommitmentById(r.id));
+  public async listExpensesAndCommitments(actor?: UserProfile): Promise<ExpenseCommitmentRecord[]> {
+    const rows = (await this.execDb.all('SELECT id FROM expenses_commitments ORDER BY voucher_date DESC, created_at DESC')) as Array<{ id: string }>;
+    const all = await Promise.all(rows.map(async (r) => await this.getExpenseCommitmentById(r.id)));
 
     // Privacy restriction: Personal Insurance & Owner Drawings hidden from general staff unless Owner/Accountant
     const isPrivileged =
@@ -8077,13 +7599,13 @@ export class CorePlatformService {
   /**
    * Aggregated Sales, Purchase, Dalali & GST Register (SRS Sec 14.1, 14.3).
    */
-  public getGstSalesPurchaseRegisters(params?: {
+  public async getGstSalesPurchaseRegisters(params?: {
     fromDate?: string;
     toDate?: string;
-  }): GstSalesPurchaseRegisterRow[] {
+  }): Promise<GstSalesPurchaseRegisterRow[]> {
     const rows: GstSalesPurchaseRegisterRow[] = [];
 
-    for (const bill of this.listCashCreditBills()) {
+    for (const bill of (await this.listCashCreditBills())) {
       if (params?.fromDate && bill.billDate < params.fromDate) continue;
       if (params?.toDate && bill.billDate > params.toDate) continue;
       rows.push({
@@ -8108,7 +7630,7 @@ export class CorePlatformService {
       });
     }
 
-    for (const kp of this.listKharidiPattis()) {
+    for (const kp of (await this.listKharidiPattis())) {
       if (params?.fromDate && kp.invoiceDate < params.fromDate) continue;
       if (params?.toDate && kp.invoiceDate > params.toDate) continue;
 
@@ -8147,7 +7669,7 @@ export class CorePlatformService {
       });
     }
 
-    for (const fp of this.listFarmerPattis()) {
+    for (const fp of (await this.listFarmerPattis())) {
       if (params?.fromDate && fp.pattiDate < params.fromDate) continue;
       if (params?.toDate && fp.pattiDate > params.toDate) continue;
       rows.push({
@@ -8172,7 +7694,7 @@ export class CorePlatformService {
       });
     }
 
-    for (const dkp of this.listDalaliKharidiPattis()) {
+    for (const dkp of (await this.listDalaliKharidiPattis())) {
       if (params?.fromDate && dkp.pattiDate < params.fromDate) continue;
       if (params?.toDate && dkp.pattiDate > params.toDate) continue;
 
@@ -8218,45 +7740,31 @@ export class CorePlatformService {
   // CHUNK 8: DAY-END CLOSE, VALIDATION ENGINE & SMS OUTBOX SIMULATOR
   // ==========================================================================
 
-  public getDayCloseStatus(businessDate = getTodayIST()): DayCloseRecord {
+  public async getDayCloseStatus(businessDate = getTodayIST()): Promise<DayCloseRecord> {
     const cleanDate = businessDate.trim();
-    const existing = this.db
-      .prepare('SELECT * FROM day_closes WHERE business_date = ?')
-      .get(cleanDate) as Record<string, unknown> | undefined;
+    const existing = (await this.execDb.get('SELECT * FROM day_closes WHERE business_date = ?', cleanDate)) as Record<string, unknown> | undefined;
 
     // Compute live cash & journal totals for this businessDate
-    const priorCashRow = this.db
-      .prepare(
-        `SELECT
+    const priorCashRow = (await this.execDb.get(`SELECT
            COALESCE(SUM(jl.debit_paise), 0) as dr,
            COALESCE(SUM(jl.credit_paise), 0) as cr
          FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
-         WHERE jl.account_code = '1001' AND je.transaction_date < ?`
-      )
-      .get(cleanDate) as { dr: number; cr: number };
+         WHERE jl.account_code = '1001' AND je.transaction_date < ?`, cleanDate)) as { dr: number; cr: number };
 
-    const dayCashRow = this.db
-      .prepare(
-        `SELECT
+    const dayCashRow = (await this.execDb.get(`SELECT
            COALESCE(SUM(jl.debit_paise), 0) as cash_in,
            COALESCE(SUM(jl.credit_paise), 0) as cash_out
          FROM journal_lines jl
          JOIN journal_entries je ON je.id = jl.journal_entry_id
-         WHERE jl.account_code = '1001' AND je.transaction_date = ?`
-      )
-      .get(cleanDate) as { cash_in: number; cash_out: number };
+         WHERE jl.account_code = '1001' AND je.transaction_date = ?`, cleanDate)) as { cash_in: number; cash_out: number };
 
-    const dayTotalsRow = this.db
-      .prepare(
-        `SELECT
+    const dayTotalsRow = (await this.execDb.get(`SELECT
            COUNT(*) as cnt,
            COALESCE(SUM(total_debit_paise), 0) as total_dr,
            COALESCE(SUM(total_credit_paise), 0) as total_cr
          FROM journal_entries
-         WHERE transaction_date = ?`
-      )
-      .get(cleanDate) as { cnt: number; total_dr: number; total_cr: number };
+         WHERE transaction_date = ?`, cleanDate)) as { cnt: number; total_dr: number; total_cr: number };
 
     const cashOpeningPaise = Number(priorCashRow.dr || 0) - Number(priorCashRow.cr || 0);
     const cashInPaise = Number(dayCashRow.cash_in || 0);
@@ -8306,28 +7814,27 @@ export class CorePlatformService {
     };
   }
 
-  public listDayCloses(): DayCloseRecord[] {
-    const rows = this.db
-      .prepare('SELECT business_date FROM day_closes ORDER BY business_date DESC')
-      .all() as Array<{ business_date: string }>;
-    return rows.map((r) => this.getDayCloseStatus(r.business_date));
+  public async listDayCloses(): Promise<DayCloseRecord[]> {
+    const rows = (await this.execDb.all('SELECT business_date FROM day_closes ORDER BY business_date DESC')) as Array<{ business_date: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getDayCloseStatus(r.business_date)));
   }
 
   /**
    * Formal Day-End Close (SRS Sec 11.3, 11.4, AT-15).
    * Verifies balanced journal postings, snapshots cash/accounting totals, and locks the date.
    */
-  public closeBusinessDay(params: {
+  public async closeBusinessDay(params: {
     businessDate?: string;
     physicalCashCountedPaise?: number;
     notes?: string;
     actor: UserProfile;
-  }): DayCloseRecord {
+  }): Promise<DayCloseRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
 
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       const cleanDate = (params.businessDate || getTodayIST()).trim();
-      const preview = this.getDayCloseStatus(cleanDate);
+      const preview = (await this.getDayCloseStatus(cleanDate));
 
       if (preview.totalDebitPaise !== preview.totalCreditPaise) {
         throw new Error(
@@ -8342,9 +7849,7 @@ export class CorePlatformService {
       const variancePaise = physicalCash - preview.cashClosingPaise;
       const nowIso = new Date().toISOString();
 
-      this.db
-        .prepare(
-          `INSERT INTO day_closes (
+      (await this.execDb.run(`INSERT INTO day_closes (
             business_date, status, cash_opening_paise, cash_in_paise, cash_out_paise,
             cash_closing_paise, physical_cash_counted_paise, cash_variance_paise,
             total_debit_paise, total_credit_paise, journal_entry_count,
@@ -8363,10 +7868,7 @@ export class CorePlatformService {
             journal_entry_count = excluded.journal_entry_count,
             closed_by = excluded.closed_by,
             closed_at = excluded.closed_at,
-            notes = excluded.notes`
-        )
-        .run(
-          cleanDate,
+            notes = excluded.notes`, cleanDate,
           preview.cashOpeningPaise,
           preview.cashInPaise,
           preview.cashOutPaise,
@@ -8378,10 +7880,9 @@ export class CorePlatformService {
           preview.journalEntryCount,
           params.actor.fullName,
           nowIso,
-          (params.notes || '').trim()
-        );
+          (params.notes || '').trim()));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'DAY_CLOSE',
         entityId: cleanDate,
         action: 'CLOSE_BUSINESS_DAY',
@@ -8396,49 +7897,45 @@ export class CorePlatformService {
         reason: (params.notes || `Closed business day ${cleanDate}`).trim(),
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getDayCloseStatus(cleanDate);
-    });
-
-    return tx();
+      return (await this.getDayCloseStatus(cleanDate));
+    })
+    );
   }
 
   /**
    * Authorized Reopen of a Closed Business Day (SRS Sec 11.4, AT-15).
    * Strictly requires PermissionKey.REOPEN_CLOSED_DAY and a mandatory audit reason.
    */
-  public reopenBusinessDay(params: {
+  public async reopenBusinessDay(params: {
     businessDate: string;
     reopenReason: string;
     actor: UserProfile;
-  }): DayCloseRecord {
+  }): Promise<DayCloseRecord> {
     this.requirePermission(params.actor, PermissionKey.REOPEN_CLOSED_DAY);
     const reason = (params.reopenReason || '').trim();
     if (reason.length < 4) {
       throw new Error('A clear audit reason (min 4 characters) is mandatory to reopen a closed business day.');
     }
 
-    const tx = this.db.transaction(() => {
+    return await this.execDb.transaction(async (tx) =>
+      this.txStorage.run(tx, async () => {
       const cleanDate = params.businessDate.trim();
-      const existing = this.getDayCloseStatus(cleanDate);
+      const existing = (await this.getDayCloseStatus(cleanDate));
       if (existing.status !== 'CLOSED') {
         throw new Error(`Business day ${cleanDate} is not currently in CLOSED state.`);
       }
 
       const nowIso = new Date().toISOString();
-      this.db
-        .prepare(
-          `UPDATE day_closes
+      (await this.execDb.run(`UPDATE day_closes
            SET status = 'REOPENED',
                reopened_by = ?,
                reopened_at = ?,
                reopen_reason = ?
-           WHERE business_date = ?`
-        )
-        .run(params.actor.fullName, nowIso, reason, cleanDate);
+           WHERE business_date = ?`, params.actor.fullName, nowIso, reason, cleanDate));
 
-      this.recordAuditLog({
+      (await this.recordAuditLog({
         entityType: 'DAY_CLOSE',
         entityId: cleanDate,
         action: 'REOPEN_BUSINESS_DAY',
@@ -8452,20 +7949,19 @@ export class CorePlatformService {
         reason,
         approvedBy: params.actor.fullName,
         actor: params.actor,
-      });
+      }));
 
-      return this.getDayCloseStatus(cleanDate);
-    });
-
-    return tx();
+      return (await this.getDayCloseStatus(cleanDate));
+    })
+    );
   }
 
   /**
    * Automatic Error & Mismatch Detection Engine (SRS Sec 17.1 & 17.2).
    */
-  public getValidationIssues(): ValidationIssueRecord[] {
+  public async getValidationIssues(): Promise<ValidationIssueRecord[]> {
     const issues: ValidationIssueRecord[] = [];
-    const khata = this.getCompanyKhataBook();
+    const khata = (await this.getCompanyKhataBook());
 
     if (khata.summary.totalAccountingDebitPaise !== khata.summary.totalAccountingCreditPaise) {
       issues.push({
@@ -8478,7 +7974,7 @@ export class CorePlatformService {
       });
     }
 
-    for (const st of this.listCommodityStockStatus()) {
+    for (const st of (await this.listCommodityStockStatus())) {
       const thresholdQuintals = st.commodity.lowStockThresholdQuintals ?? 0;
       if (st.closingOwnedWeightGrams < 0 || st.closingOwnedBags < 0) {
         issues.push({
@@ -8504,7 +8000,7 @@ export class CorePlatformService {
       }
     }
 
-    const pendingCheques = this.listCheques().filter((c) => c.status === 'PENDING');
+    const pendingCheques = (await this.listCheques()).filter((c) => c.status === 'PENDING');
     if (pendingCheques.length > 0) {
       issues.push({
         id: 'VAL-PENDING-CHEQUES',
@@ -8523,7 +8019,7 @@ export class CorePlatformService {
    * Pluggable SMS Outbox Simulator with Failure Isolation & Idempotent Retry (SRS Sec 16.3, AT-12).
    * Never rolls back a financial transaction if SMS gateway fails; retries never duplicate ledger entries.
    */
-  public sendOrQueueSmsNotification(params: {
+  public async sendOrQueueSmsNotification(params: {
     idempotencyKey?: string;
     eventType: SmsOutboxRecord['eventType'];
     recipientPhone: string;
@@ -8533,17 +8029,15 @@ export class CorePlatformService {
     sourceDocNo: string;
     simulateProviderFailure?: boolean;
     actor: UserProfile;
-  }): SmsOutboxRecord {
+  }): Promise<SmsOutboxRecord> {
     const idemKey = (
       params.idempotencyKey ||
       `SMS-${params.eventType}-${params.sourceDocNo}-${params.recipientPhone}`
     ).trim();
 
-    const existing = this.db
-      .prepare('SELECT id FROM sms_logs WHERE idempotency_key = ?')
-      .get(idemKey) as { id: string } | undefined;
+    const existing = (await this.execDb.get('SELECT id FROM sms_logs WHERE idempotency_key = ?', idemKey)) as { id: string } | undefined;
     if (existing) {
-      return this.getSmsLogById(existing.id);
+      return (await this.getSmsLogById(existing.id));
     }
 
     const id = `SMS-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
@@ -8553,16 +8047,11 @@ export class CorePlatformService {
     const lastError = failed ? 'SIMULATED_GATEWAY_TIMEOUT: Provider unreachable' : null;
     const sentAt = failed ? null : nowIso;
 
-    this.db
-      .prepare(
-        `INSERT INTO sms_logs (
+    (await this.execDb.run(`INSERT INTO sms_logs (
           id, idempotency_key, event_type, recipient_phone, recipient_name,
           language, message_body, source_doc_no, status, retry_count,
           last_error, sent_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
-      )
-      .run(
-        id,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`, id,
         idemKey,
         params.eventType,
         params.recipientPhone.trim(),
@@ -8573,27 +8062,22 @@ export class CorePlatformService {
         status,
         lastError,
         sentAt,
-        nowIso
-      );
+        nowIso));
 
-    return this.getSmsLogById(id);
+    return (await this.getSmsLogById(id));
   }
 
-  public retrySmsNotification(params: { smsId: string; actor: UserProfile }): SmsOutboxRecord {
-    const existing = this.getSmsLogById(params.smsId);
+  public async retrySmsNotification(params: { smsId: string; actor: UserProfile }): Promise<SmsOutboxRecord> {
+    const existing = (await this.getSmsLogById(params.smsId));
     const nowIso = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE sms_logs
+    (await this.execDb.run(`UPDATE sms_logs
          SET status = 'SENT',
              retry_count = retry_count + 1,
              last_error = NULL,
              sent_at = ?
-         WHERE id = ?`
-      )
-      .run(nowIso, existing.id);
+         WHERE id = ?`, nowIso, existing.id));
 
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'SMS_OUTBOX',
       entityId: existing.id,
       action: 'RETRY_SMS_NOTIFICATION',
@@ -8601,15 +8085,13 @@ export class CorePlatformService {
       afterData: { status: 'SENT', retryCount: existing.retryCount + 1 },
       reason: `Retried SMS delivery for ${existing.sourceDocNo} without touching accounting ledgers`,
       actor: params.actor,
-    });
+    }));
 
-    return this.getSmsLogById(existing.id);
+    return (await this.getSmsLogById(existing.id));
   }
 
-  public getSmsLogById(id: string): SmsOutboxRecord {
-    const r = this.db
-      .prepare('SELECT * FROM sms_logs WHERE id = ?')
-      .get(id) as Record<string, unknown> | undefined;
+  public async getSmsLogById(id: string): Promise<SmsOutboxRecord> {
+    const r = (await this.execDb.get('SELECT * FROM sms_logs WHERE id = ?', id)) as Record<string, unknown> | undefined;
     if (!r) {
       throw new Error(`SMS Log not found: ${id}`);
     }
@@ -8630,20 +8112,18 @@ export class CorePlatformService {
     };
   }
 
-  public listSmsOutbox(): SmsOutboxRecord[] {
-    const rows = this.db
-      .prepare('SELECT id FROM sms_logs ORDER BY created_at DESC')
-      .all() as Array<{ id: string }>;
-    return rows.map((r) => this.getSmsLogById(r.id));
+  public async listSmsOutbox(): Promise<SmsOutboxRecord[]> {
+    const rows = (await this.execDb.all('SELECT id FROM sms_logs ORDER BY created_at DESC')) as Array<{ id: string }>;
+    return await Promise.all(rows.map(async (r) => await this.getSmsLogById(r.id)));
   }
 
   // ==========================================================================
   // CHUNK 9: COMPREHENSIVE FINANCIAL REPORTS & BACKUP/RESTORE VERIFIER (AT-18)
   // ==========================================================================
 
-  public getComprehensiveFinancialReport(asOfDate = getTodayIST()): ComprehensiveFinancialReport {
-    const khata = this.getCompanyKhataBook({ toDate: asOfDate });
-    const stockStatuses = this.listCommodityStockStatus(asOfDate);
+  public async getComprehensiveFinancialReport(asOfDate = getTodayIST()): Promise<ComprehensiveFinancialReport> {
+    const khata = (await this.getCompanyKhataBook({ toDate: asOfDate }));
+    const stockStatuses = (await this.listCommodityStockStatus(asOfDate));
 
     const tbLines: TrialBalanceLine[] = khata.accounts.map((acc) => {
       const dr = acc.totalDebitPaise || 0;
@@ -8759,7 +8239,7 @@ export class CorePlatformService {
         retainedNetProfitPaise: netProfitOrLossPaise,
         totalLiabilitiesAndEquityPaise,
       },
-      gstAndTaxRegister: this.getGstSalesPurchaseRegisters({ toDate: asOfDate }),
+      gstAndTaxRegister: (await this.getGstSalesPurchaseRegisters({ toDate: asOfDate })),
     };
   }
 
@@ -8785,7 +8265,7 @@ export class CorePlatformService {
   /**
    * Generate a Checksummed Database Backup Snapshot & Verify Restore Integrity (SRS Sec 18.3, AT-18).
    */
-  public createSystemBackupSnapshot(actor: UserProfile): SystemBackupSnapshot {
+  public async createSystemBackupSnapshot(actor: UserProfile): Promise<SystemBackupSnapshot> {
     this.requirePermission(actor, PermissionKey.EXPORT_SENSITIVE_DATA);
 
     const tablesToExport = [
@@ -8816,7 +8296,7 @@ export class CorePlatformService {
     const tableCounts: Record<string, number> = {};
 
     for (const table of tablesToExport) {
-      const rows = this.db.prepare(`SELECT * FROM ${table}`).all() as Record<string, unknown>[];
+      const rows = (await this.execDb.all(`SELECT * FROM ${table}`)) as Record<string, unknown>[];
       if (table === 'parties') {
         payload[table] = rows.map((p) => ({
           ...p,
@@ -8830,11 +8310,11 @@ export class CorePlatformService {
       tableCounts[table] = rows.length;
     }
 
-    const khata = this.getCompanyKhataBook({ actor });
+    const khata = (await this.getCompanyKhataBook({ actor }));
     const serializedPayload = JSON.stringify(payload);
     const checksumSha256 = this.computeBackupChecksum(serializedPayload);
 
-    this.recordAuditLog({
+    (await this.recordAuditLog({
       entityType: 'SYSTEM_BACKUP',
       entityId: `BKP-${Date.now()}`,
       action: 'CREATE_BACKUP_SNAPSHOT',
@@ -8847,7 +8327,7 @@ export class CorePlatformService {
       reason: 'Exported full SGT database backup snapshot',
       approvedBy: actor.fullName,
       actor,
-    });
+    }));
 
     return {
       formatVersion: 'SGT-BACKUP-V1',

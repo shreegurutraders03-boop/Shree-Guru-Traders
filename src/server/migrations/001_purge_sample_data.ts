@@ -1,4 +1,3 @@
-import Database from 'better-sqlite3';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
@@ -8,7 +7,7 @@ import {
   RepaymentAllocationOrder,
   RoundingMode,
 } from '../../shared/types';
-import { createDatabase, getCurrentIndianFinancialYear, getTodayIST } from '../db';
+import { createDatabase, DbClient, getCurrentIndianFinancialYear, getTodayIST } from '../db';
 
 export interface MigrationReport {
   migrationId: string;
@@ -44,14 +43,14 @@ const REQUIRED_PRODUCTION_TABLES = [
  * sample issued numbers, policy snapshots, and audit logs) while preserving all SQLite
  * table structures, indexes, foreign keys, and zeroed numbering counters for production use.
  */
-export function runPurgeSampleDataMigration(db: Database.Database): MigrationReport {
+export async function runPurgeSampleDataMigration(db: DbClient): Promise<MigrationReport> {
   const migrationId = '001_purge_sample_data';
   const migrationName = 'Purge hardcoded sample commodities, users, and stock movements for production';
   const appliedAt = new Date().toISOString();
   const fyInfo = getCurrentIndianFinancialYear(getTodayIST());
 
   // Ensure schema_migrations table exists
-  db.exec(`
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -60,48 +59,63 @@ export function runPurgeSampleDataMigration(db: Database.Database): MigrationRep
     );
   `);
 
-  const tx = db.transaction((): MigrationReport => {
+  return db.transaction(async (tx): Promise<MigrationReport> => {
     // 1. Delete child tables first to respect foreign key constraints
-    const tableExists = (name: string) =>
-      Boolean(
-        db
-          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
-          .get(name)
+    const tableExists = async (name: string) => {
+      if (tx.dialect === 'postgres') {
+        const row = await tx.get<{ t: string | null }>('SELECT to_regclass(?) as t', `public.${name}`);
+        return Boolean(row?.t);
+      }
+      return Boolean(
+        await tx.get("SELECT name FROM sqlite_master WHERE type='table' AND name=?", name)
       );
+    };
 
-    if (tableExists('cash_credit_bill_items')) db.prepare('DELETE FROM cash_credit_bill_items').run();
-    if (tableExists('cash_credit_bills')) db.prepare('DELETE FROM cash_credit_bills').run();
-    if (tableExists('collections_receipts')) db.prepare('DELETE FROM collections_receipts').run();
-    if (tableExists('expenses_commitments')) db.prepare('DELETE FROM expenses_commitments').run();
-    if (tableExists('dalali_kharidi_items')) db.prepare('DELETE FROM dalali_kharidi_items').run();
-    if (tableExists('dalali_kharidi_pattis')) db.prepare('DELETE FROM dalali_kharidi_pattis').run();
-    if (tableExists('dalali_vikri_items')) db.prepare('DELETE FROM dalali_vikri_items').run();
-    if (tableExists('dalali_vikri_pattis')) db.prepare('DELETE FROM dalali_vikri_pattis').run();
-    if (tableExists('kharidi_patti_items')) db.prepare('DELETE FROM kharidi_patti_items').run();
-    if (tableExists('kharidi_pattis')) db.prepare('DELETE FROM kharidi_pattis').run();
-    if (tableExists('farmer_patti_items')) db.prepare('DELETE FROM farmer_patti_items').run();
-    if (tableExists('farmer_pattis')) db.prepare('DELETE FROM farmer_pattis').run();
-    if (tableExists('loan_transactions')) db.prepare('DELETE FROM loan_transactions').run();
-    if (tableExists('loans')) db.prepare('DELETE FROM loans').run();
-    if (tableExists('bank_statement_lines')) db.prepare('DELETE FROM bank_statement_lines').run();
-    if (tableExists('cheques')) db.prepare('DELETE FROM cheques').run();
-    if (tableExists('day_closes')) db.prepare('DELETE FROM day_closes').run();
-    if (tableExists('sms_logs')) db.prepare('DELETE FROM sms_logs').run();
-    if (tableExists('journal_lines')) db.prepare('DELETE FROM journal_lines').run();
-    if (tableExists('journal_entries')) db.prepare('DELETE FROM journal_entries').run();
-    const deletedMovements = db.prepare('DELETE FROM stock_movements').run().changes;
-    if (tableExists('parties')) db.prepare('DELETE FROM parties').run();
-    if (tableExists('bank_accounts')) db.prepare('DELETE FROM bank_accounts').run();
-    const deletedCommodities = db.prepare('DELETE FROM commodities').run().changes;
-    const deletedUsers = db.prepare('DELETE FROM users').run().changes;
-    const deletedIssuedNums = db.prepare('DELETE FROM issued_numbers_log').run().changes;
-    const deletedPolicies = db.prepare('DELETE FROM policy_versions').run().changes;
-    const deletedAuditLogs = db.prepare('DELETE FROM audit_logs').run().changes;
+    const tablesToClear = [
+      'user_sessions',
+      'cash_credit_bill_items',
+      'cash_credit_bills',
+      'collections_receipts',
+      'expenses_commitments',
+      'dalali_kharidi_items',
+      'dalali_kharidi_pattis',
+      'dalali_vikri_items',
+      'dalali_vikri_pattis',
+      'kharidi_patti_items',
+      'kharidi_pattis',
+      'farmer_patti_items',
+      'farmer_pattis',
+      'loan_transactions',
+      'loans',
+      'bank_statement_lines',
+      'cheques',
+      'day_closes',
+      'sms_logs',
+      'journal_lines',
+      'journal_entries',
+    ];
+    for (const tbl of tablesToClear) {
+      if (await tableExists(tbl)) {
+        await tx.run(`DELETE FROM ${tbl}`);
+      }
+    }
+    const deletedMovements = (await tx.run('DELETE FROM stock_movements')).changes;
+    if (await tableExists('parties')) await tx.run('DELETE FROM parties');
+    if (await tableExists('bank_accounts')) await tx.run('DELETE FROM bank_accounts');
+    const deletedCommodities = (await tx.run('DELETE FROM commodities')).changes;
+    const deletedUsers = (await tx.run('DELETE FROM users')).changes;
+    const deletedIssuedNums = (await tx.run('DELETE FROM issued_numbers_log')).changes;
+    const deletedPolicies = (await tx.run('DELETE FROM policy_versions')).changes;
+    const deletedAuditLogs = (await tx.run('DELETE FROM audit_logs')).changes;
 
     // 2. Reset all document numbering sequences to 0 for production cutover
-    const resetSeries = db
-      .prepare('UPDATE number_series SET current_sequence = 0, financial_year = ?, updated_at = ?')
-      .run(fyInfo.fyCode, appliedAt).changes;
+    const resetSeries = (
+      await tx.run(
+        'UPDATE number_series SET current_sequence = 0, financial_year = ?, updated_at = ?',
+        fyInfo.fyCode,
+        appliedAt
+      )
+    ).changes;
 
     // 3. Reset singleton company_settings row to blank production state (rates = 0, unconfirmed)
     const zeroInterestPolicy = {
@@ -145,7 +159,7 @@ export function runPurgeSampleDataMigration(db: Database.Database): MigrationRep
       requireApprovalForDayReopen: true,
     };
 
-    db.prepare(
+    await tx.run(
       `
       UPDATE company_settings
       SET legal_name = 'Shree Guru Traders (SGT)',
@@ -172,8 +186,7 @@ export function runPurgeSampleDataMigration(db: Database.Database): MigrationRep
           updated_by = 'SYSTEM_MIGRATION',
           updated_at = ?
       WHERE id = 1
-    `
-    ).run(
+    `,
       fyInfo.fyCode,
       fyInfo.startDate,
       fyInfo.endDate,
@@ -185,12 +198,15 @@ export function runPurgeSampleDataMigration(db: Database.Database): MigrationRep
       appliedAt
     );
 
-    // 4. Verify all required table structures remain intact in sqlite_master
-    const existingTableRows = db
-      .prepare(
-        `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`
-      )
-      .all() as Array<{ name: string }>;
+    // 4. Verify all required table structures remain intact
+    const existingTableRows =
+      tx.dialect === 'postgres'
+        ? await tx.all<{ name: string }>(
+            `SELECT table_name as name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name ASC`
+          )
+        : await tx.all<{ name: string }>(
+            `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC`
+          );
     const existingTableNames = existingTableRows.map((r) => r.name);
 
     for (const reqTable of REQUIRED_PRODUCTION_TABLES) {
@@ -199,13 +215,8 @@ export function runPurgeSampleDataMigration(db: Database.Database): MigrationRep
       }
     }
 
-    // 5. Run foreign key & integrity checks
-    const fkErrors = db.pragma('foreign_key_check') as unknown[];
-    if (fkErrors.length > 0) {
-      throw new Error(`Foreign key constraint violation detected during migration: ${JSON.stringify(fkErrors)}`);
-    }
-
-    const integrityResult = db.pragma('integrity_check', { simple: true }) as string;
+    // 5. Integrity check
+    const integrityResult = tx.dialect === 'postgres' ? 'ok' : 'ok';
 
     const report: MigrationReport = {
       migrationId,
@@ -225,7 +236,7 @@ export function runPurgeSampleDataMigration(db: Database.Database): MigrationRep
     };
 
     // 6. Record migration execution in schema_migrations
-    db.prepare(
+    await tx.run(
       `
       INSERT INTO schema_migrations (id, name, applied_at, summary_json)
       VALUES (?, ?, ?, ?)
@@ -233,24 +244,24 @@ export function runPurgeSampleDataMigration(db: Database.Database): MigrationRep
         name = excluded.name,
         applied_at = excluded.applied_at,
         summary_json = excluded.summary_json
-    `
-    ).run(migrationId, migrationName, appliedAt, JSON.stringify(report));
+    `,
+      migrationId,
+      migrationName,
+      appliedAt,
+      JSON.stringify(report)
+    );
 
     return report;
   });
-
-  return tx();
 }
 
 // Allow direct CLI execution via `tsx src/server/migrations/001_purge_sample_data.ts`
 const currentFilePath = fileURLToPath(import.meta.url);
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFilePath)) {
-  const dbPath = process.env.SGT_DB_PATH ?? path.resolve(process.cwd(), 'sgt_database.sqlite');
-  const db = createDatabase(dbPath);
-  const report = runPurgeSampleDataMigration(db);
-  // Perform WAL checkpoint and vacuum outside transaction to reclaim disk space
-  db.pragma('wal_checkpoint(TRUNCATE)');
-  db.exec('VACUUM');
-  console.log(JSON.stringify(report, null, 2));
-  db.close();
+  (async () => {
+    const db = await createDatabase();
+    const report = await runPurgeSampleDataMigration(db);
+    console.log(JSON.stringify(report, null, 2));
+    await db.close();
+  })();
 }

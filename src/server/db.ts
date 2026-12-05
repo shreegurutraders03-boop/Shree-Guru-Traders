@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import postgres from 'postgres';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -98,9 +99,237 @@ export function getBootstrapSystemActor(): UserProfile {
   };
 }
 
-export function createDatabase(dbFilePath?: string): Database.Database {
+export interface DbRunResult {
+  changes: number;
+}
+
+export interface DbQueryExecutor {
+  readonly dialect: 'sqlite' | 'postgres';
+  get<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T | undefined>;
+  all<T = Record<string, unknown>>(sql: string, ...params: unknown[]): Promise<T[]>;
+  run(sql: string, ...params: unknown[]): Promise<DbRunResult>;
+  exec(sql: string): Promise<void>;
+  transaction<T>(fn: (tx: DbQueryExecutor) => Promise<T>): Promise<T>;
+}
+
+export interface DbClient extends DbQueryExecutor {
+  close(): Promise<void>;
+}
+
+/**
+ * Converts SQLite-style `?` parameter placeholders to PostgreSQL `$1, $2, ...`
+ * while ignoring `?` characters inside single-quoted string literals.
+ */
+export function convertQuestionPlaceholdersToDollar(sql: string): string {
+  let out = '';
+  let idx = 1;
+  let inSingleQuote = false;
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    if (ch === "'") {
+      if (inSingleQuote && sql[i + 1] === "'") {
+        out += "''";
+        i++;
+        continue;
+      }
+      inSingleQuote = !inSingleQuote;
+      out += ch;
+    } else if (ch === '?' && !inSingleQuote) {
+      out += `$${idx++}`;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+class SqliteTxExecutor implements DbQueryExecutor {
+  public readonly dialect = 'sqlite' as const;
+
+  constructor(private readonly raw: Database.Database) {}
+
+  public async get<T = Record<string, unknown>>(
+    sql: string,
+    ...params: unknown[]
+  ): Promise<T | undefined> {
+    return this.raw.prepare(sql).get(...params) as T | undefined;
+  }
+
+  public async all<T = Record<string, unknown>>(
+    sql: string,
+    ...params: unknown[]
+  ): Promise<T[]> {
+    return this.raw.prepare(sql).all(...params) as T[];
+  }
+
+  public async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
+    const info = this.raw.prepare(sql).run(...params);
+    return { changes: info.changes };
+  }
+
+  public async exec(sql: string): Promise<void> {
+    this.raw.exec(sql);
+  }
+
+  public async transaction<T>(fn: (tx: DbQueryExecutor) => Promise<T>): Promise<T> {
+    return fn(this);
+  }
+}
+
+class SqliteDbClient implements DbClient {
+  public readonly dialect = 'sqlite' as const;
+  private txChain: Promise<void> = Promise.resolve();
+
+  constructor(private readonly raw: Database.Database) {}
+
+  public async get<T = Record<string, unknown>>(
+    sql: string,
+    ...params: unknown[]
+  ): Promise<T | undefined> {
+    return this.raw.prepare(sql).get(...params) as T | undefined;
+  }
+
+  public async all<T = Record<string, unknown>>(
+    sql: string,
+    ...params: unknown[]
+  ): Promise<T[]> {
+    return this.raw.prepare(sql).all(...params) as T[];
+  }
+
+  public async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
+    const info = this.raw.prepare(sql).run(...params);
+    return { changes: info.changes };
+  }
+
+  public async exec(sql: string): Promise<void> {
+    this.raw.exec(sql);
+  }
+
+  public async transaction<T>(fn: (tx: DbQueryExecutor) => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = this.txChain;
+    this.txChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      this.raw.exec('BEGIN IMMEDIATE');
+      try {
+        const result = await fn(new SqliteTxExecutor(this.raw));
+        this.raw.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          this.raw.exec('ROLLBACK');
+        } catch {
+          // ignore rollback error if connection already rolled back
+        }
+        throw err;
+      }
+    } finally {
+      release();
+    }
+  }
+
+  public async close(): Promise<void> {
+    this.raw.close();
+  }
+}
+
+class PostgresQueryExecutor implements DbQueryExecutor {
+  public readonly dialect = 'postgres' as const;
+
+  constructor(protected readonly sqlClient: postgres.Sql<any>) {}
+
+  public async get<T = Record<string, unknown>>(
+    sql: string,
+    ...params: unknown[]
+  ): Promise<T | undefined> {
+    const pgSql = convertQuestionPlaceholdersToDollar(sql);
+    const rows = await this.sqlClient.unsafe(pgSql, params as postgres.ParameterOrJSON<never>[]);
+    return rows[0] as T | undefined;
+  }
+
+  public async all<T = Record<string, unknown>>(
+    sql: string,
+    ...params: unknown[]
+  ): Promise<T[]> {
+    const pgSql = convertQuestionPlaceholdersToDollar(sql);
+    const rows = await this.sqlClient.unsafe(pgSql, params as postgres.ParameterOrJSON<never>[]);
+    return Array.from(rows) as T[];
+  }
+
+  public async run(sql: string, ...params: unknown[]): Promise<DbRunResult> {
+    const pgSql = convertQuestionPlaceholdersToDollar(sql);
+    const result = await this.sqlClient.unsafe(pgSql, params as postgres.ParameterOrJSON<never>[]);
+    return { changes: result.count ?? 0 };
+  }
+
+  public async exec(sql: string): Promise<void> {
+    await this.sqlClient.unsafe(sql);
+  }
+
+  public async transaction<T>(fn: (tx: DbQueryExecutor) => Promise<T>): Promise<T> {
+    return fn(this);
+  }
+}
+
+class PostgresDbClient extends PostgresQueryExecutor implements DbClient {
+  public async transaction<T>(fn: (tx: DbQueryExecutor) => Promise<T>): Promise<T> {
+    const result = await this.sqlClient.begin(async (txSql) => {
+      const txExecutor = new PostgresQueryExecutor(txSql as unknown as postgres.Sql<any>);
+      return await fn(txExecutor);
+    });
+    return result as T;
+  }
+
+  public async close(): Promise<void> {
+    await this.sqlClient.end({ timeout: 5 });
+  }
+}
+
+export async function createDatabase(dbFilePathOrUrl?: string): Promise<DbClient> {
+  const envUrl = process.env.DATABASE_URL?.trim();
+  const isExplicitSqlite =
+    dbFilePathOrUrl === ':memory:' ||
+    (typeof dbFilePathOrUrl === 'string' &&
+      !dbFilePathOrUrl.startsWith('postgres://') &&
+      !dbFilePathOrUrl.startsWith('postgresql://'));
+
+  const targetUrl =
+    dbFilePathOrUrl &&
+    (dbFilePathOrUrl.startsWith('postgres://') || dbFilePathOrUrl.startsWith('postgresql://'))
+      ? dbFilePathOrUrl
+      : !isExplicitSqlite && envUrl
+        ? envUrl
+        : null;
+
+  if (targetUrl) {
+    const sqlClient = postgres(targetUrl, {
+      ssl: targetUrl.includes('localhost') || targetUrl.includes('127.0.0.1') ? false : 'require',
+      prepare: false,
+      max: Number(process.env.PG_POOL_MAX) || 10,
+      idle_timeout: 20,
+      connect_timeout: 15,
+      types: {
+        bigint: {
+          to: 20,
+          from: [20],
+          parse: (val: string) => {
+            const num = Number(val);
+            return Number.isSafeInteger(num) ? num : Number(val);
+          },
+          serialize: (val: number | bigint) => String(val),
+        },
+      },
+    });
+    const client = new PostgresDbClient(sqlClient);
+    await initializeSchemaAndBaseline(client);
+    return client;
+  }
+
   let resolvedPath =
-    dbFilePath ?? process.env.SGT_DB_PATH ?? path.resolve(process.cwd(), 'sgt_database.sqlite');
+    dbFilePathOrUrl ?? process.env.SGT_DB_PATH ?? path.resolve(process.cwd(), 'sgt_database.sqlite');
 
   if (resolvedPath !== ':memory:') {
     try {
@@ -116,31 +345,39 @@ export function createDatabase(dbFilePath?: string): Database.Database {
     }
   }
 
-  let db: Database.Database;
+  let rawDb: Database.Database;
   try {
-    db = new Database(resolvedPath);
+    rawDb = new Database(resolvedPath);
   } catch (dbErr) {
     console.warn(`Warning: Could not open database at ${resolvedPath} (${dbErr}). Falling back to local database.`);
     resolvedPath = path.resolve(process.cwd(), 'sgt_database.sqlite');
-    db = new Database(resolvedPath);
+    rawDb = new Database(resolvedPath);
   }
 
   if (resolvedPath !== ':memory:') {
-    db.pragma('journal_mode = WAL');
+    rawDb.pragma('journal_mode = WAL');
   }
-  db.pragma('foreign_keys = ON');
+  rawDb.pragma('foreign_keys = ON');
 
-  initializeSchemaAndBaseline(db);
-  return db;
+  const client = new SqliteDbClient(rawDb);
+  await initializeSchemaAndBaseline(client);
+  return client;
 }
 
-function initializeSchemaAndBaseline(db: Database.Database): void {
-  db.exec(`
+async function initializeSchemaAndBaseline(db: DbClient): Promise<void> {
+  const schemaDdl = `
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
       applied_at TEXT NOT NULL,
       summary_json TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      token TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      expires_at BIGINT NOT NULL,
+      created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS users (
@@ -249,15 +486,15 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       hsn_code TEXT NOT NULL,
       default_unit TEXT NOT NULL DEFAULT 'QUINTAL',
       reference_bag_weight_kg REAL,
-      low_stock_threshold_grams INTEGER NOT NULL DEFAULT 0,
-      standard_rate_per_quintal_paise INTEGER NOT NULL DEFAULT 0,
+      low_stock_threshold_grams BIGINT NOT NULL DEFAULT 0,
+      standard_rate_per_quintal_paise BIGINT NOT NULL DEFAULT 0,
       stock_tracking_mode TEXT NOT NULL DEFAULT 'BOTH',
       gst_applicable_default INTEGER NOT NULL DEFAULT 0,
       cgst_rate_bps INTEGER NOT NULL DEFAULT 0,
       sgst_rate_bps INTEGER NOT NULL DEFAULT 0,
       igst_rate_bps INTEGER NOT NULL DEFAULT 0,
       commission_rate_bps INTEGER NOT NULL DEFAULT 0,
-      hamali_per_bag_paise INTEGER NOT NULL DEFAULT 0,
+      hamali_per_bag_paise BIGINT NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'ACTIVE',
       created_at TEXT NOT NULL
     );
@@ -270,13 +507,13 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       direction TEXT NOT NULL,
       ownership_type TEXT NOT NULL DEFAULT 'SGT_OWNED',
       bags_delta INTEGER NOT NULL,
-      weight_grams_delta INTEGER NOT NULL,
-      gross_weight_grams INTEGER NOT NULL DEFAULT 0,
-      tare_weight_grams INTEGER NOT NULL DEFAULT 0,
+      weight_grams_delta BIGINT NOT NULL,
+      gross_weight_grams BIGINT NOT NULL DEFAULT 0,
+      tare_weight_grams BIGINT NOT NULL DEFAULT 0,
       moisture_pct REAL NOT NULL DEFAULT 0,
-      rate_per_quintal_paise INTEGER NOT NULL,
-      total_value_paise INTEGER NOT NULL,
-      gst_amount_paise INTEGER NOT NULL DEFAULT 0,
+      rate_per_quintal_paise BIGINT NOT NULL,
+      total_value_paise BIGINT NOT NULL,
+      gst_amount_paise BIGINT NOT NULL DEFAULT 0,
       party_id TEXT,
       party_name TEXT NOT NULL,
       settlement_mode TEXT NOT NULL DEFAULT 'CREDIT',
@@ -319,7 +556,7 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       id_proof_no_masked TEXT NOT NULL DEFAULT '',
       id_proof_verified INTEGER NOT NULL DEFAULT 0,
       signature_data_url TEXT,
-      opening_balance_paise INTEGER NOT NULL DEFAULT 0,
+      opening_balance_paise BIGINT NOT NULL DEFAULT 0,
       opening_balance_type TEXT NOT NULL DEFAULT 'DR',
       opening_balance_date TEXT NOT NULL DEFAULT '',
       opening_balance_notes TEXT NOT NULL DEFAULT '',
@@ -353,8 +590,8 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       source_id TEXT NOT NULL,
       idempotency_key TEXT NOT NULL UNIQUE,
       narration TEXT NOT NULL,
-      total_debit_paise INTEGER NOT NULL,
-      total_credit_paise INTEGER NOT NULL,
+      total_debit_paise BIGINT NOT NULL,
+      total_credit_paise BIGINT NOT NULL,
       cash_flow_summary TEXT NOT NULL DEFAULT 'NON_CASH',
       status TEXT NOT NULL DEFAULT 'POSTED',
       reversal_of_entry_id TEXT,
@@ -373,8 +610,8 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       party_id TEXT,
       bank_account_id TEXT,
       ledger_bucket TEXT NOT NULL DEFAULT 'GENERAL',
-      debit_paise INTEGER NOT NULL DEFAULT 0,
-      credit_paise INTEGER NOT NULL DEFAULT 0,
+      debit_paise BIGINT NOT NULL DEFAULT 0,
+      credit_paise BIGINT NOT NULL DEFAULT 0,
       cash_direction TEXT NOT NULL DEFAULT 'NON_CASH',
       line_note TEXT NOT NULL DEFAULT '',
       FOREIGN KEY(journal_entry_id) REFERENCES journal_entries(id),
@@ -390,9 +627,9 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       account_type TEXT NOT NULL DEFAULT 'CURRENT',
       account_number_masked TEXT NOT NULL,
       ifsc_code TEXT NOT NULL DEFAULT '',
-      opening_balance_paise INTEGER NOT NULL DEFAULT 0,
+      opening_balance_paise BIGINT NOT NULL DEFAULT 0,
       opening_balance_type TEXT NOT NULL DEFAULT 'DR',
-      reconciled_statement_balance_paise INTEGER NOT NULL DEFAULT 0,
+      reconciled_statement_balance_paise BIGINT NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'ACTIVE',
       created_at TEXT NOT NULL
     );
@@ -405,7 +642,7 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       bank_account_id TEXT NOT NULL,
       party_id TEXT,
       party_name TEXT NOT NULL,
-      amount_paise INTEGER NOT NULL,
+      amount_paise BIGINT NOT NULL,
       purpose TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'PENDING',
       cleared_date TEXT,
@@ -423,8 +660,8 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       value_date TEXT NOT NULL,
       description TEXT NOT NULL,
       reference_no TEXT NOT NULL DEFAULT '',
-      debit_paise INTEGER NOT NULL DEFAULT 0,
-      credit_paise INTEGER NOT NULL DEFAULT 0,
+      debit_paise BIGINT NOT NULL DEFAULT 0,
+      credit_paise BIGINT NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'UNMATCHED',
       matched_journal_line_id TEXT,
       matched_entry_no TEXT,
@@ -439,7 +676,7 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       loan_no TEXT NOT NULL UNIQUE,
       farmer_id TEXT NOT NULL,
       disbursement_date TEXT NOT NULL,
-      principal_paise INTEGER NOT NULL,
+      principal_paise BIGINT NOT NULL,
       payment_mode TEXT NOT NULL,
       bank_account_id TEXT,
       bank_reference TEXT NOT NULL DEFAULT '',
@@ -448,8 +685,8 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       interest_method TEXT NOT NULL,
       day_count_convention TEXT NOT NULL,
       repayment_order TEXT NOT NULL,
-      principal_repaid_paise INTEGER NOT NULL DEFAULT 0,
-      interest_paid_paise INTEGER NOT NULL DEFAULT 0,
+      principal_repaid_paise BIGINT NOT NULL DEFAULT 0,
+      interest_paid_paise BIGINT NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'ACTIVE',
       notes TEXT NOT NULL DEFAULT '',
       journal_entry_id TEXT NOT NULL,
@@ -465,9 +702,9 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       txn_no TEXT NOT NULL,
       transaction_date TEXT NOT NULL,
       txn_type TEXT NOT NULL,
-      total_amount_paise INTEGER NOT NULL,
-      principal_component_paise INTEGER NOT NULL,
-      interest_component_paise INTEGER NOT NULL,
+      total_amount_paise BIGINT NOT NULL,
+      principal_component_paise BIGINT NOT NULL,
+      interest_component_paise BIGINT NOT NULL,
       payment_mode TEXT NOT NULL,
       bank_account_id TEXT,
       reference_no TEXT NOT NULL DEFAULT '',
@@ -487,28 +724,28 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       ownership_mode TEXT NOT NULL DEFAULT 'FARMER_AGENCY',
       vehicle_no TEXT NOT NULL DEFAULT '',
       total_bags INTEGER NOT NULL DEFAULT 0,
-      total_net_weight_grams INTEGER NOT NULL DEFAULT 0,
-      gross_crop_amount_paise INTEGER NOT NULL DEFAULT 0,
+      total_net_weight_grams BIGINT NOT NULL DEFAULT 0,
+      gross_crop_amount_paise BIGINT NOT NULL DEFAULT 0,
       commission_rate_bps INTEGER NOT NULL DEFAULT 0,
-      commission_amount_paise INTEGER NOT NULL DEFAULT 0,
-      hamali_amount_paise INTEGER NOT NULL DEFAULT 0,
-      weighment_fee_paise INTEGER NOT NULL DEFAULT 0,
-      mandi_fee_paise INTEGER NOT NULL DEFAULT 0,
-      other_deductions_paise INTEGER NOT NULL DEFAULT 0,
+      commission_amount_paise BIGINT NOT NULL DEFAULT 0,
+      hamali_amount_paise BIGINT NOT NULL DEFAULT 0,
+      weighment_fee_paise BIGINT NOT NULL DEFAULT 0,
+      mandi_fee_paise BIGINT NOT NULL DEFAULT 0,
+      other_deductions_paise BIGINT NOT NULL DEFAULT 0,
       other_deductions_label TEXT NOT NULL DEFAULT '',
-      total_operational_deductions_paise INTEGER NOT NULL DEFAULT 0,
+      total_operational_deductions_paise BIGINT NOT NULL DEFAULT 0,
       linked_loan_id TEXT,
       linked_loan_no TEXT,
-      loan_due_before_patti_paise INTEGER NOT NULL DEFAULT 0,
-      loan_principal_recovered_paise INTEGER NOT NULL DEFAULT 0,
-      loan_interest_recovered_paise INTEGER NOT NULL DEFAULT 0,
-      total_loan_recovered_paise INTEGER NOT NULL DEFAULT 0,
-      carry_forward_loan_balance_paise INTEGER NOT NULL DEFAULT 0,
-      net_payable_paise INTEGER NOT NULL DEFAULT 0,
+      loan_due_before_patti_paise BIGINT NOT NULL DEFAULT 0,
+      loan_principal_recovered_paise BIGINT NOT NULL DEFAULT 0,
+      loan_interest_recovered_paise BIGINT NOT NULL DEFAULT 0,
+      total_loan_recovered_paise BIGINT NOT NULL DEFAULT 0,
+      carry_forward_loan_balance_paise BIGINT NOT NULL DEFAULT 0,
+      net_payable_paise BIGINT NOT NULL DEFAULT 0,
       payment_mode TEXT NOT NULL DEFAULT 'CASH',
       bank_account_id TEXT,
-      amount_paid_now_paise INTEGER NOT NULL DEFAULT 0,
-      balance_payable_paise INTEGER NOT NULL DEFAULT 0,
+      amount_paid_now_paise BIGINT NOT NULL DEFAULT 0,
+      balance_payable_paise BIGINT NOT NULL DEFAULT 0,
       journal_entry_id TEXT NOT NULL,
       idempotency_key TEXT NOT NULL UNIQUE,
       notes TEXT NOT NULL DEFAULT '',
@@ -523,12 +760,12 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       line_no INTEGER NOT NULL,
       commodity_id TEXT NOT NULL,
       bags INTEGER NOT NULL,
-      gross_weight_grams INTEGER NOT NULL,
-      tare_weight_grams INTEGER NOT NULL DEFAULT 0,
+      gross_weight_grams BIGINT NOT NULL,
+      tare_weight_grams BIGINT NOT NULL DEFAULT 0,
       moisture_pct REAL NOT NULL DEFAULT 0,
-      net_weight_grams INTEGER NOT NULL,
-      rate_per_quintal_paise INTEGER NOT NULL,
-      gross_amount_paise INTEGER NOT NULL,
+      net_weight_grams BIGINT NOT NULL,
+      rate_per_quintal_paise BIGINT NOT NULL,
+      gross_amount_paise BIGINT NOT NULL,
       FOREIGN KEY(patti_id) REFERENCES farmer_pattis(id),
       FOREIGN KEY(commodity_id) REFERENCES commodities(id)
     );
@@ -543,18 +780,18 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       linked_farmer_id TEXT,
       vehicle_no TEXT NOT NULL DEFAULT '',
       total_bags INTEGER NOT NULL DEFAULT 0,
-      total_net_weight_grams INTEGER NOT NULL DEFAULT 0,
-      total_base_amount_paise INTEGER NOT NULL DEFAULT 0,
+      total_net_weight_grams BIGINT NOT NULL DEFAULT 0,
+      total_base_amount_paise BIGINT NOT NULL DEFAULT 0,
       buyer_commission_bps INTEGER NOT NULL DEFAULT 0,
-      buyer_commission_paise INTEGER NOT NULL DEFAULT 0,
-      buyer_hamali_packing_paise INTEGER NOT NULL DEFAULT 0,
-      buyer_market_fee_paise INTEGER NOT NULL DEFAULT 0,
-      total_gst_paise INTEGER NOT NULL DEFAULT 0,
-      net_receivable_paise INTEGER NOT NULL DEFAULT 0,
+      buyer_commission_paise BIGINT NOT NULL DEFAULT 0,
+      buyer_hamali_packing_paise BIGINT NOT NULL DEFAULT 0,
+      buyer_market_fee_paise BIGINT NOT NULL DEFAULT 0,
+      total_gst_paise BIGINT NOT NULL DEFAULT 0,
+      net_receivable_paise BIGINT NOT NULL DEFAULT 0,
       payment_mode TEXT NOT NULL DEFAULT 'CREDIT',
       bank_account_id TEXT,
-      amount_received_now_paise INTEGER NOT NULL DEFAULT 0,
-      balance_receivable_paise INTEGER NOT NULL DEFAULT 0,
+      amount_received_now_paise BIGINT NOT NULL DEFAULT 0,
+      balance_receivable_paise BIGINT NOT NULL DEFAULT 0,
       journal_entry_id TEXT NOT NULL,
       idempotency_key TEXT NOT NULL UNIQUE,
       notes TEXT NOT NULL DEFAULT '',
@@ -569,15 +806,15 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       line_no INTEGER NOT NULL,
       commodity_id TEXT NOT NULL,
       bags INTEGER NOT NULL,
-      net_weight_grams INTEGER NOT NULL,
-      rate_per_quintal_paise INTEGER NOT NULL,
-      base_amount_paise INTEGER NOT NULL,
+      net_weight_grams BIGINT NOT NULL,
+      rate_per_quintal_paise BIGINT NOT NULL,
+      base_amount_paise BIGINT NOT NULL,
       gst_applicable INTEGER NOT NULL DEFAULT 0,
       cgst_rate_bps INTEGER NOT NULL DEFAULT 0,
       sgst_rate_bps INTEGER NOT NULL DEFAULT 0,
       igst_rate_bps INTEGER NOT NULL DEFAULT 0,
-      gst_amount_paise INTEGER NOT NULL DEFAULT 0,
-      line_total_paise INTEGER NOT NULL,
+      gst_amount_paise BIGINT NOT NULL DEFAULT 0,
+      line_total_paise BIGINT NOT NULL,
       FOREIGN KEY(kharidi_patti_id) REFERENCES kharidi_pattis(id),
       FOREIGN KEY(commodity_id) REFERENCES commodities(id)
     );
@@ -594,23 +831,23 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       vehicle_no TEXT NOT NULL DEFAULT '',
       total_bags INTEGER NOT NULL DEFAULT 0,
       total_andiges INTEGER NOT NULL DEFAULT 0,
-      total_net_weight_grams INTEGER NOT NULL DEFAULT 0,
-      gross_sale_amount_paise INTEGER NOT NULL DEFAULT 0,
+      total_net_weight_grams BIGINT NOT NULL DEFAULT 0,
+      gross_sale_amount_paise BIGINT NOT NULL DEFAULT 0,
       commission_rate_bps INTEGER NOT NULL DEFAULT 0,
-      commission_amount_paise INTEGER NOT NULL DEFAULT 0,
-      hamali_amount_paise INTEGER NOT NULL DEFAULT 0,
-      niitu_fee_paise INTEGER NOT NULL DEFAULT 0,
-      tukad_fee_paise INTEGER NOT NULL DEFAULT 0,
-      rmc_fee_paise INTEGER NOT NULL DEFAULT 0,
-      vehicle_rent_paise INTEGER NOT NULL DEFAULT 0,
-      hand_loan_advance_paise INTEGER NOT NULL DEFAULT 0,
-      other_deductions_paise INTEGER NOT NULL DEFAULT 0,
-      total_deductions_paise INTEGER NOT NULL DEFAULT 0,
-      net_payable_paise INTEGER NOT NULL DEFAULT 0,
+      commission_amount_paise BIGINT NOT NULL DEFAULT 0,
+      hamali_amount_paise BIGINT NOT NULL DEFAULT 0,
+      niitu_fee_paise BIGINT NOT NULL DEFAULT 0,
+      tukad_fee_paise BIGINT NOT NULL DEFAULT 0,
+      rmc_fee_paise BIGINT NOT NULL DEFAULT 0,
+      vehicle_rent_paise BIGINT NOT NULL DEFAULT 0,
+      hand_loan_advance_paise BIGINT NOT NULL DEFAULT 0,
+      other_deductions_paise BIGINT NOT NULL DEFAULT 0,
+      total_deductions_paise BIGINT NOT NULL DEFAULT 0,
+      net_payable_paise BIGINT NOT NULL DEFAULT 0,
       payment_mode TEXT NOT NULL DEFAULT 'CASH',
       bank_account_id TEXT,
-      amount_paid_now_paise INTEGER NOT NULL DEFAULT 0,
-      balance_payable_paise INTEGER NOT NULL DEFAULT 0,
+      amount_paid_now_paise BIGINT NOT NULL DEFAULT 0,
+      balance_payable_paise BIGINT NOT NULL DEFAULT 0,
       amount_in_words TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'FINALIZED',
       reversal_reason TEXT,
@@ -629,12 +866,12 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       commodity_id TEXT NOT NULL,
       bags INTEGER NOT NULL,
       andiges INTEGER NOT NULL DEFAULT 0,
-      gross_weight_grams INTEGER NOT NULL,
-      tare_weight_grams INTEGER NOT NULL DEFAULT 0,
+      gross_weight_grams BIGINT NOT NULL,
+      tare_weight_grams BIGINT NOT NULL DEFAULT 0,
       moisture_pct REAL NOT NULL DEFAULT 0,
-      net_weight_grams INTEGER NOT NULL,
-      rate_per_quintal_paise INTEGER NOT NULL,
-      gross_amount_paise INTEGER NOT NULL,
+      net_weight_grams BIGINT NOT NULL,
+      rate_per_quintal_paise BIGINT NOT NULL,
+      gross_amount_paise BIGINT NOT NULL,
       FOREIGN KEY(patti_id) REFERENCES dalali_vikri_pattis(id),
       FOREIGN KEY(commodity_id) REFERENCES commodities(id)
     );
@@ -650,20 +887,20 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       vehicle_no TEXT NOT NULL DEFAULT '',
       total_bags INTEGER NOT NULL DEFAULT 0,
       total_andiges INTEGER NOT NULL DEFAULT 0,
-      total_net_weight_grams INTEGER NOT NULL DEFAULT 0,
-      total_base_amount_paise INTEGER NOT NULL DEFAULT 0,
+      total_net_weight_grams BIGINT NOT NULL DEFAULT 0,
+      total_base_amount_paise BIGINT NOT NULL DEFAULT 0,
       commission_rate_bps INTEGER NOT NULL DEFAULT 0,
-      commission_amount_paise INTEGER NOT NULL DEFAULT 0,
-      hamali_amount_paise INTEGER NOT NULL DEFAULT 0,
-      niitu_fee_paise INTEGER NOT NULL DEFAULT 0,
-      tukad_fee_paise INTEGER NOT NULL DEFAULT 0,
-      rmc_fee_paise INTEGER NOT NULL DEFAULT 0,
-      total_gst_paise INTEGER NOT NULL DEFAULT 0,
-      net_receivable_paise INTEGER NOT NULL DEFAULT 0,
+      commission_amount_paise BIGINT NOT NULL DEFAULT 0,
+      hamali_amount_paise BIGINT NOT NULL DEFAULT 0,
+      niitu_fee_paise BIGINT NOT NULL DEFAULT 0,
+      tukad_fee_paise BIGINT NOT NULL DEFAULT 0,
+      rmc_fee_paise BIGINT NOT NULL DEFAULT 0,
+      total_gst_paise BIGINT NOT NULL DEFAULT 0,
+      net_receivable_paise BIGINT NOT NULL DEFAULT 0,
       payment_mode TEXT NOT NULL DEFAULT 'CREDIT',
       bank_account_id TEXT,
-      amount_received_now_paise INTEGER NOT NULL DEFAULT 0,
-      balance_receivable_paise INTEGER NOT NULL DEFAULT 0,
+      amount_received_now_paise BIGINT NOT NULL DEFAULT 0,
+      balance_receivable_paise BIGINT NOT NULL DEFAULT 0,
       amount_in_words TEXT NOT NULL DEFAULT '',
       status TEXT NOT NULL DEFAULT 'FINALIZED',
       reversal_reason TEXT,
@@ -682,15 +919,15 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       commodity_id TEXT NOT NULL,
       bags INTEGER NOT NULL,
       andiges INTEGER NOT NULL DEFAULT 0,
-      net_weight_grams INTEGER NOT NULL,
-      rate_per_quintal_paise INTEGER NOT NULL,
-      base_amount_paise INTEGER NOT NULL,
+      net_weight_grams BIGINT NOT NULL,
+      rate_per_quintal_paise BIGINT NOT NULL,
+      base_amount_paise BIGINT NOT NULL,
       gst_applicable INTEGER NOT NULL DEFAULT 0,
       cgst_rate_bps INTEGER NOT NULL DEFAULT 0,
       sgst_rate_bps INTEGER NOT NULL DEFAULT 0,
       igst_rate_bps INTEGER NOT NULL DEFAULT 0,
-      gst_amount_paise INTEGER NOT NULL DEFAULT 0,
-      line_total_paise INTEGER NOT NULL,
+      gst_amount_paise BIGINT NOT NULL DEFAULT 0,
+      line_total_paise BIGINT NOT NULL,
       FOREIGN KEY(patti_id) REFERENCES dalali_kharidi_pattis(id),
       FOREIGN KEY(commodity_id) REFERENCES commodities(id)
     );
@@ -711,27 +948,27 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       origin_place TEXT NOT NULL DEFAULT '',
       destination_place TEXT NOT NULL DEFAULT '',
       delivery_note_no TEXT NOT NULL DEFAULT '',
-      freight_advance_paise INTEGER NOT NULL DEFAULT 0,
+      freight_advance_paise BIGINT NOT NULL DEFAULT 0,
       total_bags INTEGER NOT NULL DEFAULT 0,
       total_andiges INTEGER NOT NULL DEFAULT 0,
-      total_net_weight_grams INTEGER NOT NULL DEFAULT 0,
-      total_base_amount_paise INTEGER NOT NULL DEFAULT 0,
-      commission_paise INTEGER NOT NULL DEFAULT 0,
-      hamali_packing_paise INTEGER NOT NULL DEFAULT 0,
-      rmc_fee_paise INTEGER NOT NULL DEFAULT 0,
-      tukad_fee_paise INTEGER NOT NULL DEFAULT 0,
+      total_net_weight_grams BIGINT NOT NULL DEFAULT 0,
+      total_base_amount_paise BIGINT NOT NULL DEFAULT 0,
+      commission_paise BIGINT NOT NULL DEFAULT 0,
+      hamali_packing_paise BIGINT NOT NULL DEFAULT 0,
+      rmc_fee_paise BIGINT NOT NULL DEFAULT 0,
+      tukad_fee_paise BIGINT NOT NULL DEFAULT 0,
       cst_or_other_tax_label TEXT NOT NULL DEFAULT '',
-      cst_or_other_tax_paise INTEGER NOT NULL DEFAULT 0,
-      total_cgst_paise INTEGER NOT NULL DEFAULT 0,
-      total_sgst_paise INTEGER NOT NULL DEFAULT 0,
-      total_igst_paise INTEGER NOT NULL DEFAULT 0,
-      total_gst_paise INTEGER NOT NULL DEFAULT 0,
-      net_bill_amount_paise INTEGER NOT NULL DEFAULT 0,
+      cst_or_other_tax_paise BIGINT NOT NULL DEFAULT 0,
+      total_cgst_paise BIGINT NOT NULL DEFAULT 0,
+      total_sgst_paise BIGINT NOT NULL DEFAULT 0,
+      total_igst_paise BIGINT NOT NULL DEFAULT 0,
+      total_gst_paise BIGINT NOT NULL DEFAULT 0,
+      net_bill_amount_paise BIGINT NOT NULL DEFAULT 0,
       amount_in_words TEXT NOT NULL DEFAULT '',
       payment_mode TEXT NOT NULL DEFAULT 'CREDIT',
       bank_account_id TEXT,
-      amount_received_now_paise INTEGER NOT NULL DEFAULT 0,
-      balance_receivable_paise INTEGER NOT NULL DEFAULT 0,
+      amount_received_now_paise BIGINT NOT NULL DEFAULT 0,
+      balance_receivable_paise BIGINT NOT NULL DEFAULT 0,
       status TEXT NOT NULL DEFAULT 'FINALIZED',
       reversal_reason TEXT,
       reversal_date TEXT,
@@ -753,18 +990,18 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       hsn_code TEXT NOT NULL DEFAULT '',
       bags INTEGER NOT NULL,
       andiges INTEGER NOT NULL DEFAULT 0,
-      net_weight_grams INTEGER NOT NULL,
-      rate_per_quintal_paise INTEGER NOT NULL,
-      base_amount_paise INTEGER NOT NULL,
+      net_weight_grams BIGINT NOT NULL,
+      rate_per_quintal_paise BIGINT NOT NULL,
+      base_amount_paise BIGINT NOT NULL,
       gst_applicable INTEGER NOT NULL DEFAULT 0,
       cgst_rate_bps INTEGER NOT NULL DEFAULT 0,
       sgst_rate_bps INTEGER NOT NULL DEFAULT 0,
       igst_rate_bps INTEGER NOT NULL DEFAULT 0,
-      cgst_amount_paise INTEGER NOT NULL DEFAULT 0,
-      sgst_amount_paise INTEGER NOT NULL DEFAULT 0,
-      igst_amount_paise INTEGER NOT NULL DEFAULT 0,
-      gst_amount_paise INTEGER NOT NULL DEFAULT 0,
-      line_total_paise INTEGER NOT NULL,
+      cgst_amount_paise BIGINT NOT NULL DEFAULT 0,
+      sgst_amount_paise BIGINT NOT NULL DEFAULT 0,
+      igst_amount_paise BIGINT NOT NULL DEFAULT 0,
+      gst_amount_paise BIGINT NOT NULL DEFAULT 0,
+      line_total_paise BIGINT NOT NULL,
       FOREIGN KEY(bill_id) REFERENCES cash_credit_bills(id),
       FOREIGN KEY(commodity_id) REFERENCES commodities(id)
     );
@@ -778,13 +1015,13 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       target_bill_type TEXT NOT NULL DEFAULT 'ON_ACCOUNT',
       target_bill_id TEXT,
       target_bill_no TEXT,
-      amount_paise INTEGER NOT NULL,
-      discount_allowed_paise INTEGER NOT NULL DEFAULT 0,
+      amount_paise BIGINT NOT NULL,
+      discount_allowed_paise BIGINT NOT NULL DEFAULT 0,
       payment_mode TEXT NOT NULL DEFAULT 'CASH',
       bank_account_id TEXT,
       reference_no TEXT NOT NULL DEFAULT '',
-      bill_balance_before_paise INTEGER NOT NULL DEFAULT 0,
-      bill_balance_after_paise INTEGER NOT NULL DEFAULT 0,
+      bill_balance_before_paise BIGINT NOT NULL DEFAULT 0,
+      bill_balance_after_paise BIGINT NOT NULL DEFAULT 0,
       journal_entry_id TEXT NOT NULL,
       idempotency_key TEXT NOT NULL UNIQUE,
       notes TEXT NOT NULL DEFAULT '',
@@ -801,9 +1038,9 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       accounting_classification TEXT NOT NULL DEFAULT 'OPERATING_EXPENSE',
       payee_name TEXT NOT NULL,
       party_id TEXT,
-      amount_paise INTEGER NOT NULL,
-      gst_amount_paise INTEGER NOT NULL DEFAULT 0,
-      total_amount_paise INTEGER NOT NULL,
+      amount_paise BIGINT NOT NULL,
+      gst_amount_paise BIGINT NOT NULL DEFAULT 0,
+      total_amount_paise BIGINT NOT NULL,
       payment_mode TEXT NOT NULL DEFAULT 'CASH',
       bank_account_id TEXT,
       reference_no TEXT NOT NULL DEFAULT '',
@@ -822,14 +1059,14 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS day_closes (
       business_date TEXT PRIMARY KEY,
       status TEXT NOT NULL DEFAULT 'CLOSED',
-      cash_opening_paise INTEGER NOT NULL DEFAULT 0,
-      cash_in_paise INTEGER NOT NULL DEFAULT 0,
-      cash_out_paise INTEGER NOT NULL DEFAULT 0,
-      cash_closing_paise INTEGER NOT NULL DEFAULT 0,
-      physical_cash_counted_paise INTEGER NOT NULL DEFAULT 0,
-      cash_variance_paise INTEGER NOT NULL DEFAULT 0,
-      total_debit_paise INTEGER NOT NULL DEFAULT 0,
-      total_credit_paise INTEGER NOT NULL DEFAULT 0,
+      cash_opening_paise BIGINT NOT NULL DEFAULT 0,
+      cash_in_paise BIGINT NOT NULL DEFAULT 0,
+      cash_out_paise BIGINT NOT NULL DEFAULT 0,
+      cash_closing_paise BIGINT NOT NULL DEFAULT 0,
+      physical_cash_counted_paise BIGINT NOT NULL DEFAULT 0,
+      cash_variance_paise BIGINT NOT NULL DEFAULT 0,
+      total_debit_paise BIGINT NOT NULL DEFAULT 0,
+      total_credit_paise BIGINT NOT NULL DEFAULT 0,
       journal_entry_count INTEGER NOT NULL DEFAULT 0,
       closed_by TEXT,
       closed_at TEXT,
@@ -854,44 +1091,84 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       sent_at TEXT,
       created_at TEXT NOT NULL
     );
-  `);
+  `;
 
-  // Safe schema evolution for existing SQLite files created in Chunk 1
-  const ensureColumn = (tableName: string, columnName: string, definition: string) => {
-    const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === columnName)) {
-      db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`);
+  if (db.dialect === 'postgres') {
+    const existingAll = await db.get<{ t: string | null }>(
+      "SELECT to_regclass('public.sms_logs') as t"
+    );
+    const existingSessions = await db.get<{ t: string | null }>(
+      "SELECT to_regclass('public.user_sessions') as t"
+    );
+    if (!existingAll?.t || !existingSessions?.t) {
+      const statements = schemaDdl
+        .split(/;\s*\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const stmt of statements) {
+        const match = stmt.match(/CREATE TABLE IF NOT EXISTS\s+([a-z0-9_]+)/i);
+        if (match) {
+          const tbl = match[1];
+          const exists = await db.get<{ t: string | null }>(
+            'SELECT to_regclass(?) as t',
+            `public.${tbl}`
+          );
+          if (exists?.t) continue;
+        }
+        await db.exec(stmt);
+      }
+    }
+  } else {
+    await db.exec(schemaDdl);
+  }
+
+  // Safe schema evolution for existing SQLite/Postgres databases
+  const ensureColumn = async (tableName: string, columnName: string, definition: string) => {
+    if (db.dialect === 'postgres') {
+      const col = await db.get<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name = ?`,
+        tableName,
+        columnName
+      );
+      if (!col) {
+        await db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`);
+      }
+    } else {
+      const cols = await db.all<{ name: string }>(`PRAGMA table_info(${tableName})`);
+      if (!cols.some((c) => c.name === columnName)) {
+        await db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`);
+      }
     }
   };
 
-  ensureColumn('commodities', 'stock_tracking_mode', "TEXT NOT NULL DEFAULT 'BOTH'");
-  ensureColumn('commodities', 'gst_applicable_default', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('commodities', 'cgst_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('commodities', 'sgst_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('commodities', 'igst_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('commodities', 'commission_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('commodities', 'hamali_per_bag_paise', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('commodities', 'stock_tracking_mode', "TEXT NOT NULL DEFAULT 'BOTH'");
+  await ensureColumn('commodities', 'gst_applicable_default', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('commodities', 'cgst_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('commodities', 'sgst_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('commodities', 'igst_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('commodities', 'commission_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('commodities', 'hamali_per_bag_paise', 'BIGINT NOT NULL DEFAULT 0');
 
-  ensureColumn('stock_movements', 'gross_weight_grams', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('stock_movements', 'tare_weight_grams', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('stock_movements', 'moisture_pct', 'REAL NOT NULL DEFAULT 0');
-  ensureColumn('stock_movements', 'gst_amount_paise', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('stock_movements', 'party_id', 'TEXT');
-  ensureColumn('stock_movements', 'settlement_mode', "TEXT NOT NULL DEFAULT 'CREDIT'");
-  ensureColumn('stock_movements', 'bank_account_id', 'TEXT');
-  ensureColumn('stock_movements', 'journal_entry_id', 'TEXT');
-  ensureColumn('stock_movements', 'idempotency_key', 'TEXT');
-  ensureColumn('stock_movements', 'vehicle_no', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn('stock_movements', 'gross_weight_grams', 'BIGINT NOT NULL DEFAULT 0');
+  await ensureColumn('stock_movements', 'tare_weight_grams', 'BIGINT NOT NULL DEFAULT 0');
+  await ensureColumn('stock_movements', 'moisture_pct', 'REAL NOT NULL DEFAULT 0');
+  await ensureColumn('stock_movements', 'gst_amount_paise', 'BIGINT NOT NULL DEFAULT 0');
+  await ensureColumn('stock_movements', 'party_id', 'TEXT');
+  await ensureColumn('stock_movements', 'settlement_mode', "TEXT NOT NULL DEFAULT 'CREDIT'");
+  await ensureColumn('stock_movements', 'bank_account_id', 'TEXT');
+  await ensureColumn('stock_movements', 'journal_entry_id', 'TEXT');
+  await ensureColumn('stock_movements', 'idempotency_key', 'TEXT');
+  await ensureColumn('stock_movements', 'vehicle_no', "TEXT NOT NULL DEFAULT ''");
 
   const nowIso = new Date().toISOString();
   const todayIst = getTodayIST();
   const fyInfo = getCurrentIndianFinancialYear(todayIst);
 
   // Initialize singleton Company Settings structural row (id = 1) with blank fields and 0 unconfirmed rates
-  const settingsCount = db.prepare('SELECT COUNT(*) as cnt FROM company_settings').get() as {
-    cnt: number;
-  };
-  if (settingsCount.cnt === 0) {
+  const settingsCount = (await db.get<{ cnt: number }>(
+    'SELECT COUNT(*) as cnt FROM company_settings'
+  )) ?? { cnt: 0 };
+  if (Number(settingsCount.cnt) === 0) {
     const zeroInterestPolicy = {
       defaultRateBps: 0,
       defaultRateUnit: RateUnit.YEARLY,
@@ -933,8 +1210,8 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
       requireApprovalForDayReopen: true,
     };
 
-    db.prepare(`
-      INSERT INTO company_settings (
+    await db.run(
+      `INSERT INTO company_settings (
         id, legal_name, subtitle_en, subtitle_kn, address, village_city, state_name, pincode,
         phone_primary, phone_secondary, gstin, pan, timezone, current_fy, fy_start_date, fy_end_date,
         rounding_mode, stock_valuation_method, interest_policy_json, commission_hamali_policy_json,
@@ -943,8 +1220,7 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
         1, 'Shree Guru Traders (SGT)', '', '', '', '', '', '',
         '', '', '', '', 'Asia/Kolkata', ?, ?, ?,
         ?, 'WEIGHTED_AVERAGE', ?, ?, ?, ?, 1, 'SYSTEM', ?
-      )
-    `).run(
+      ) ON CONFLICT (id) DO NOTHING`,
       fyInfo.fyCode,
       fyInfo.startDate,
       fyInfo.endDate,
@@ -958,10 +1234,11 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
   }
 
   // Ensure all Document Number Series format definitions exist (sequences start at 0)
-  const insertSeries = db.prepare(`
-    INSERT OR IGNORE INTO number_series (id, doc_type, label_en, label_kn, financial_year, prefix, current_sequence, padding_length, include_fy_in_number, updated_at)
+  const insertSeriesSql = `
+    INSERT INTO number_series (id, doc_type, label_en, label_kn, financial_year, prefix, current_sequence, padding_length, include_fy_in_number, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, 0, 6, 0, ?)
-  `);
+    ON CONFLICT (doc_type, financial_year) DO NOTHING
+  `;
 
   const srsSeries: Array<{
     type: DocumentSeriesType;
@@ -987,14 +1264,15 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
   ];
 
   for (const s of srsSeries) {
-    insertSeries.run(`SER-${s.type}`, s.type, s.en, s.kn, fyInfo.fyCode, s.prefix, nowIso);
+    await db.run(insertSeriesSql, `SER-${s.type}`, s.type, s.en, s.kn, fyInfo.fyCode, s.prefix, nowIso);
   }
 
   // Initialize Structural System Chart of Accounts (SRS Sec 10.1 & 10.2) — ₹0 balances until posted
-  const insertAccount = db.prepare(`
-    INSERT OR IGNORE INTO accounts (id, code, name_en, name_kn, account_type, sub_type, is_system, status, created_at)
+  const insertAccountSql = `
+    INSERT INTO accounts (id, code, name_en, name_kn, account_type, sub_type, is_system, status, created_at)
     VALUES (?, ?, ?, ?, ?, ?, 1, 'ACTIVE', ?)
-  `);
+    ON CONFLICT (id) DO NOTHING
+  `;
 
   const systemAccounts = [
     { id: 'ACC-1001', code: '1001', en: 'Cash in Hand (Main Galla)', kn: 'ಕೈಯಲ್ಲಿರುವ ನಗದು (ಗಲ್ಲಾ)', type: 'ASSET', sub: 'CASH' },
@@ -1018,20 +1296,20 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
   ];
 
   for (const acc of systemAccounts) {
-    insertAccount.run(acc.id, acc.code, acc.en, acc.kn, acc.type, acc.sub, nowIso);
+    await db.run(insertAccountSql, acc.id, acc.code, acc.en, acc.kn, acc.type, acc.sub, nowIso);
   }
 
   // In non-test environments, ensure default administrator account (rohit / Password@123) exists
   if (process.env.NODE_ENV !== 'test') {
-    const adminExists = db.prepare('SELECT id FROM users WHERE username = ?').get('rohit');
+    const adminExists = await db.get<{ id: string }>('SELECT id FROM users WHERE username = ?', 'rohit');
     if (!adminExists) {
       const adminPerms = JSON.stringify(Object.values(PermissionKey));
-      db.prepare(`
-        INSERT INTO users (
+      await db.run(
+        `INSERT INTO users (
           id, username, password_hash, full_name, role, permissions_json,
           can_view_sensitive_kyc, status, last_login_at, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, 1, 'ACTIVE', NULL, ?)
-      `).run(
+        ON CONFLICT (username) DO NOTHING`,
         'USR-ADMIN-ROHIT',
         'rohit',
         hashPassword('Password@123'),
@@ -1044,11 +1322,11 @@ function initializeSchemaAndBaseline(db: Database.Database): void {
   }
 }
 
-let sharedDbInstance: Database.Database | null = null;
+let sharedDbPromise: Promise<DbClient> | null = null;
 
-export function getSharedDb(): Database.Database {
-  if (!sharedDbInstance) {
-    sharedDbInstance = createDatabase();
+export async function getSharedDb(): Promise<DbClient> {
+  if (!sharedDbPromise) {
+    sharedDbPromise = createDatabase();
   }
-  return sharedDbInstance;
+  return sharedDbPromise;
 }
