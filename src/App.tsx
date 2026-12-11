@@ -692,6 +692,7 @@ export default function App() {
   };
 
   const handleDisburseFarmerLoan = async (payload: {
+    idempotencyKey: string;
     farmerId: string;
     disbursementDate: string;
     dueDate?: string | null;
@@ -702,11 +703,12 @@ export default function App() {
     interestRateBps?: number;
     notes?: string;
   }) => {
-    await apiFetch('/api/loans', {
+    const data = await apiFetch('/api/loans', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
     await loadBootstrap();
+    return data.loan.loanNo as string;
   };
 
   const handleRecordLoanRepayment = async (

@@ -29,6 +29,20 @@ describe('Farmer accounts and security boundaries',()=>{
   async function ledger() {
     return (await request(app).get('/api/parties/'+farmerId+'/ledger').expect(200)).body.statement;
   }
+  it('posts a backdated loan once across retries but allows a separate identical loan', async () => {
+    const draft = { farmerId, disbursementDate: '2024-12-11', dueDate: null,
+      principalPaise: 15000000, interestRateBps: 1200, paymentMode: 'CASH', idempotencyKey: 'loan-draft-1' };
+    const post = (payload: typeof draft) => request(app).post('/api/loans').send(payload);
+    const retries = await Promise.all(Array.from({ length: 5 }, () => post(draft).expect(200)));
+    expect(new Set(retries.map(r => r.body.loan.id)).size).toBe(1);
+    await post({ ...draft, principalPaise: 16000000 }).expect(409);
+    const second = await post({ ...draft, idempotencyKey: 'loan-draft-2' }).expect(200);
+    expect(second.body.loan.loanNo).not.toBe(retries[0].body.loan.loanNo);
+    expect(second.body.loans).toHaveLength(2);
+    expect(second.body.loanTransactions).toHaveLength(2);
+    expect(second.body.khata.journalEntries).toHaveLength(2);
+    expect(await db.get('SELECT COUNT(*) AS n FROM issued_numbers_log WHERE doc_type = ?', 'LOAN')).toEqual({ n: 2 });
+  });
   it('shows ten loans, settles 1.5 lakh principal plus 50,000 interest and retains one lakh',async()=>{
     for(let i=0;i<10;i++) await loan(i<5?10000:20000,i<5?0:5000,i);
     const before=await request(app).get('/api/loans').query({farmerId,asOfDate:date}).expect(200);

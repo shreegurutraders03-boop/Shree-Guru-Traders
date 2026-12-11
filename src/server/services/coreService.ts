@@ -713,15 +713,20 @@ export class CorePlatformService {
   }): Promise<IssuedDocumentNumber> {
     return await this.execDb.transaction(async (tx) =>
       this.txStorage.run(tx, async () => {
+      // Serialize issuance before checking retries or reading the next sequence.
+      // SQLite already holds a write lock via BEGIN IMMEDIATE.
+      const fy = params.financialYear ?? (await this.getCompanySettings()).currentFinancialYear;
+      const seriesRow = await tx.get<Record<string, unknown>>(
+        'SELECT * FROM number_series WHERE doc_type = ? AND financial_year = ?' +
+          (tx.dialect === 'postgres' ? ' FOR UPDATE' : ''),
+        params.docType, fy
+      );
       if (params.idempotencyKey) {
         const existingIssued = (await this.execDb.get('SELECT * FROM issued_numbers_log WHERE idempotency_key = ?', params.idempotencyKey)) as Record<string, unknown> | undefined;
         if (existingIssued) {
           return this.mapIssuedNumberRow(existingIssued);
         }
       }
-
-      const fy = params.financialYear ?? (await this.getCompanySettings()).currentFinancialYear;
-      const seriesRow = (await this.execDb.get('SELECT * FROM number_series WHERE doc_type = ? AND financial_year = ?', params.docType, fy)) as Record<string, unknown> | undefined;
 
       if (!seriesRow) {
         throw new Error(`Number series not configured for ${params.docType} in FY ${fy}`);
@@ -3595,12 +3600,31 @@ export class CorePlatformService {
         params.idempotencyKey?.trim() ||
         `LOAN-${params.farmerId}-${params.disbursementDate}-${principalPaise}-${Date.now()}`;
 
-      const existingLoan = (await this.execDb.get('SELECT id FROM loans WHERE idempotency_key = ?', idemKey)) as { id: string } | undefined;
+      // A second submit must see the first loan after it commits.
+      const farmerRow = await tx.get<Record<string, unknown>>(
+        'SELECT * FROM parties WHERE id = ?' + (tx.dialect === 'postgres' ? ' FOR UPDATE' : ''),
+        params.farmerId
+      );
+      const existingLoan = await tx.get<Record<string, unknown>>('SELECT * FROM loans WHERE idempotency_key = ?', idemKey);
       if (existingLoan) {
-        return (await this.getLoanById(existingLoan.id));
+        if (existingLoan.farmer_id !== params.farmerId ||
+            existingLoan.disbursement_date !== params.disbursementDate ||
+            Number(existingLoan.principal_paise) !== principalPaise ||
+            existingLoan.payment_mode !== params.paymentMode ||
+            existingLoan.bank_account_id !== (params.bankAccountId ?? null) ||
+            existingLoan.bank_reference !== (params.bankReference ?? '').trim() ||
+            existingLoan.due_date !== (params.dueDate || null) ||
+            (params.interestRateBps != null && Number(existingLoan.interest_rate_bps) !== Math.round(params.interestRateBps)) ||
+            (params.rateUnit && existingLoan.rate_unit !== params.rateUnit) ||
+            (params.interestMethod && existingLoan.interest_method !== params.interestMethod) ||
+            (params.dayCountConvention && existingLoan.day_count_convention !== params.dayCountConvention) ||
+            (params.repaymentOrder && existingLoan.repayment_order !== params.repaymentOrder) ||
+            existingLoan.notes !== (params.notes ?? '').trim()) {
+          throw new Error('VERSION_CONFLICT: This request already posted a different loan. Check the loan register before issuing another voucher.');
+        }
+        return this.getLoanById(String(existingLoan.id));
       }
 
-      const farmerRow = (await this.execDb.get('SELECT * FROM parties WHERE id = ?', params.farmerId)) as Record<string, unknown> | undefined;
       if (!farmerRow) {
         throw new Error(`Farmer not found: ${params.farmerId}`);
       }

@@ -101,6 +101,7 @@ interface CashBankAndLoansViewProps {
     differencePaise: number;
   }>;
   onDisburseFarmerLoan: (payload: {
+    idempotencyKey: string;
     farmerId: string;
     disbursementDate: string;
     dueDate?: string | null;
@@ -110,7 +111,7 @@ interface CashBankAndLoansViewProps {
     bankReference?: string;
     interestRateBps?: number;
     notes?: string;
-  }) => Promise<void>;
+  }) => Promise<string>;
   onRecordLoanRepayment: (
     loanId: string,
     payload: {
@@ -157,6 +158,9 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
 
   // --- Farmer Loan Disbursement State (AT-02, AT-03) ---
   const [showLoanForm, setShowLoanForm] = useState<boolean>(false);
+  const [loanKey, setLoanKey] = useState(settlementKey);
+  const [postingLoan, setPostingLoan] = useState(false);
+  const postingLoanRef = React.useRef(false);
   const [loanFarmerId, setLoanFarmerId] = useState<string>(farmers[0]?.id || '');
   const [dueDate, setDueDate] = useState('');
   const [recoveryKey,setSettlementKey] = useState(()=>settlementKey());
@@ -251,9 +255,13 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
 
   const handleDisburseSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (postingLoanRef.current) return;
+    postingLoanRef.current = true;
+    setPostingLoan(true);
     setFeedback(null);
     try {
-      await onDisburseFarmerLoan({
+      const voucher = await onDisburseFarmerLoan({
+        idempotencyKey: loanKey,
         farmerId: loanFarmerId || farmers[0]?.id || '',
         disbursementDate: loanDate,
         dueDate: dueDate || null,
@@ -265,6 +273,7 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
         interestRateBps: Math.round(Number(loanRatePercent || 0) * 100),
         notes: loanNotes.trim() || 'Farmer crop advance disbursement',
       });
+      setLoanKey(settlementKey());
       setShowLoanForm(false);
       setLoanPrincipalRupees('');
       setDueDate('');
@@ -272,14 +281,16 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
       setLoanNotes('');
       setFeedback({
         type: 'success',
-        message:
-          'Farmer loan disbursed atomically: Loan voucher issued, Farmer Loan Principal Ledger debited, and Cash/Bank credited.',
+        message: `Loan voucher ${voucher} recorded in Khata.`,
       });
     } catch (err) {
       setFeedback({
         type: 'error',
         message: err instanceof Error ? err.message : 'Failed to disburse farmer loan',
       });
+    } finally {
+      postingLoanRef.current = false;
+      setPostingLoan(false);
     }
   };
 
@@ -708,7 +719,7 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
               </button>
               <button
                 type="button"
-                disabled={!canDisburseLoans}
+                disabled={!canDisburseLoans || postingLoan}
                 onClick={() => {
                   if (!loanFarmerId && farmers[0]?.id) setLoanFarmerId(farmers[0].id);
                   setShowLoanForm(!showLoanForm);
@@ -724,8 +735,10 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
           {showLoanForm && (
             <form
               onSubmit={handleDisburseSubmit}
-              className="glass-panel rounded-3xl p-6 space-y-4 border border-blue-200/80"
+              aria-busy={postingLoan}
+              className="glass-panel rounded-3xl p-6 border border-blue-200/80"
             >
+              <fieldset disabled={postingLoan} className="min-w-0 space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
@@ -868,9 +881,10 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
                   type="submit"
                   className="px-5 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-500"
                 >
-                  Issue Loan Voucher & Post Khata
+                  {postingLoan ? 'Posting loan…' : 'Issue Loan Voucher & Post Khata'}
                 </button>
               </div>
+              </fieldset>
             </form>
           )}
 
