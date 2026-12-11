@@ -210,6 +210,8 @@ export interface AuditLogEntry {
 }
 
 export interface RepaymentEventInput {
+  principalComponentPaise?: number;
+  interestComponentPaise?: number;
   date: string; // YYYY-MM-DD
   amountPaise: number;
   note?: string;
@@ -267,6 +269,9 @@ export type StockMovementDirection = 'OPENING' | 'GOODS_IN' | 'GOODS_OUT' | 'ADJ
 export type StockTrackingMode = 'OWNED' | 'AGENCY_ONLY' | 'BOTH';
 
 export interface CommodityRecord {
+    qrCode?: string;
+    purchaseGstBps?: number;
+    salesGstBps?: number;
   id: string;
   code: string;
   nameEn: string;
@@ -520,6 +525,7 @@ export interface JournalEntryRecord {
 }
 
 export interface PartyLedgerLine {
+  detailOnly?: boolean;
   lineId: string;
   journalEntryId: string;
   entryNo: string;
@@ -629,6 +635,7 @@ export interface LoanRecord {
   farmerName: string;
   farmerVillage: string;
   disbursementDate: string;
+  dueDate: string | null;
   principalPaise: number;
   paymentMode: LoanPaymentMode;
   bankAccountId: string | null;

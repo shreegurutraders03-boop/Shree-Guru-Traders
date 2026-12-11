@@ -1,5 +1,3 @@
-import path from 'path';
-import { fileURLToPath } from 'url';
 import {
   DayCountConvention,
   InterestMethod,
@@ -7,7 +5,7 @@ import {
   RepaymentAllocationOrder,
   RoundingMode,
 } from '../../shared/types';
-import { createDatabase, DbClient, getCurrentIndianFinancialYear, getTodayIST } from '../db';
+import { DbClient, getCurrentIndianFinancialYear, getTodayIST } from '../db';
 
 export interface MigrationReport {
   migrationId: string;
@@ -44,6 +42,7 @@ const REQUIRED_PRODUCTION_TABLES = [
  * table structures, indexes, foreign keys, and zeroed numbering counters for production use.
  */
 export async function runPurgeSampleDataMigration(db: DbClient): Promise<MigrationReport> {
+  if (!db.testFixture) throw new Error('Fixture reset is limited to in-memory tests.');
   const migrationId = '001_purge_sample_data';
   const migrationName = 'Purge hardcoded sample commodities, users, and stock movements for production';
   const appliedAt = new Date().toISOString();
@@ -253,15 +252,4 @@ export async function runPurgeSampleDataMigration(db: DbClient): Promise<Migrati
 
     return report;
   });
-}
-
-// Allow direct CLI execution via `tsx src/server/migrations/001_purge_sample_data.ts`
-const currentFilePath = fileURLToPath(import.meta.url);
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentFilePath)) {
-  (async () => {
-    const db = await createDatabase();
-    const report = await runPurgeSampleDataMigration(db);
-    console.log(JSON.stringify(report, null, 2));
-    await db.close();
-  })();
 }

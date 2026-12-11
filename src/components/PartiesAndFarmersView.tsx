@@ -1,3 +1,4 @@
+import { FarmerAccount, type FarmerData } from './FarmerAccount';
 import React, { useState } from 'react';
 import {
   AlertTriangle,
@@ -26,6 +27,8 @@ import { formatDateDDMMYYYY, formatPaiseToRupees, rupeesToPaise } from '../share
 import { LanguageCode } from '../shared/i18n';
 
 interface PartiesAndFarmersViewProps {
+  farmerData: FarmerData;
+
   lang: LanguageCode;
   activeUser: UserProfile;
   parties: PartyRecord[];
@@ -53,6 +56,7 @@ const PARTY_TYPE_OPTIONS: Array<{ value: PartyType; labelEn: string; labelKn: st
 ];
 
 export const PartiesAndFarmersView: React.FC<PartiesAndFarmersViewProps> = ({
+  farmerData,
   lang,
   activeUser,
   parties,
@@ -727,7 +731,7 @@ export const PartiesAndFarmersView: React.FC<PartiesAndFarmersViewProps> = ({
       {/* Party / Farmer Khata Sub-Ledger Statement Modal (SRS Sec 10.1) */}
       {(ledgerStatement || ledgerLoading) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/20 backdrop-blur-sm p-4">
-          <div className="glass-panel-strong max-w-4xl w-full max-h-[88vh] flex flex-col p-6 border border-white/90">
+          <div className="glass-panel-strong max-w-4xl w-full max-h-[88vh] overflow-y-auto p-6 border border-white/90">
             {ledgerLoading || !ledgerStatement ? (
               <div className="py-12 text-center text-sm text-slate-600">
                 Loading Party Khata Sub-Ledger...
@@ -752,6 +756,7 @@ export const PartiesAndFarmersView: React.FC<PartiesAndFarmersViewProps> = ({
                   </button>
                 </div>
 
+                {ledgerStatement.party.partyType === 'FARMER' && <FarmerAccount data={farmerData} id={ledgerStatement.party.id}/>}
                 {/* Distinct Farmer Bucket Breakdown (SRS Sec 10.1) */}
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 my-4">
                   <div className="p-3 rounded-xl bg-white/80 border border-slate-200/80">
@@ -783,7 +788,7 @@ export const PartiesAndFarmersView: React.FC<PartiesAndFarmersViewProps> = ({
                   </div>
                   <div className="p-3 rounded-xl bg-blue-50/80 border border-blue-200/80">
                     <div className="text-[11px] font-semibold text-blue-700 uppercase">
-                      Overall Net Closing Balance
+                      Posted closing balance
                     </div>
                     <div className="text-base font-bold font-mono tabular-nums text-blue-900 mt-0.5">
                       {formatPaiseToRupees(ledgerStatement.closingBalancePaise)}{' '}
@@ -792,6 +797,9 @@ export const PartiesAndFarmersView: React.FC<PartiesAndFarmersViewProps> = ({
                   </div>
                 </div>
 
+                {ledgerStatement.party.partyType === 'FARMER' && (
+                  <p className="mb-3 text-xs text-slate-600">Posted balances exclude unposted interest. See Farmer owes above for principal plus interest.</p>
+                )}
                 {/* Chronological Ledger Table */}
                 <div className="flex-1 overflow-y-auto border border-slate-200/80 rounded-xl bg-white/70">
                   {ledgerStatement.lines.length === 0 ? (

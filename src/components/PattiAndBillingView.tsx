@@ -1,3 +1,5 @@
+import { allocateLoans, settlementKey } from '../shared/loanAllocation';
+import { FarmerAccount, type FarmerData, type CashSettlement } from './FarmerAccount';
 import React, { useMemo, useState } from 'react';
 import {
   FileText,
@@ -41,6 +43,9 @@ import { calculateStatutoryCharge, formatDateDDMMYYYY, formatINR, paiseToIndianW
 import { LanguageCode } from '../shared/i18n';
 
 interface PattiAndBillingViewProps {
+  farmerData: FarmerData;
+  settle: CashSettlement;
+  loadLoans: (id:string,date:string)=>Promise<LoanRecord[]>;
   lang: LanguageCode;
   activeUser: UserProfile;
   businessDate: string;
@@ -55,6 +60,7 @@ interface PattiAndBillingViewProps {
   dalaliKharidiPattis?: DalaliKharidiPattiRecord[];
   cashCreditBills?: CashCreditBillRecord[];
   onCreateFarmerPatti: (payload: {
+    idempotencyKey: string;
     pattiDate: string;
     farmerId: string;
     ownershipMode: StockOwnershipType;
@@ -254,6 +260,7 @@ function applyLineWeightUpdate<
 }
 
 export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
+  farmerData, settle, loadLoans,
   lang,
   activeUser,
   businessDate,
@@ -279,11 +286,10 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
     'FARMER_PATTI' | 'KHARIDI_PATTI' | 'DALALI_SECTION' | 'CASH_CREDIT_BILL'
   >('FARMER_PATTI');
   const [dalaliSubMode, setDalaliSubMode] = useState<'VIKRI' | 'KHARIDI'>('VIKRI');
-  const [selectedFarmerPatti, setSelectedFarmerPatti] = useState<FarmerPattiRecord | null>(
-    farmerPattis[0] ?? null
-  );
-  // --- Direct Settlement State (Section E) ---
-  const [dsFarmerId, setDsFarmerId] = useState<string>('');
+  const [selectedPattiId, setSelectedPattiId] = useState('');
+  const [dsKey,setDsKey] = useState(()=>settlementKey());
+  const [fpKey,setFpKey] = useState(()=>settlementKey());
+  const [postingPatti,setPostingPatti] = useState(false);
   const [dsSelectedPattiIds, setDsSelectedPattiIds] = useState<string[]>([]);
   const [dsSettlementDate, setDsSettlementDate] = useState<string>(businessDate);
   const [dsCustomAmountRs, setDsCustomAmountRs] = useState<string>('');
@@ -339,6 +345,17 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
   // --- Farmer Patti Form State ---
   const [fpDate, setFpDate] = useState<string>(businessDate);
   const [fpFarmerId, setFpFarmerId] = useState<string>(farmers[0]?.id ?? '');
+  const currentPattis = farmerPattis.filter(p => p.farmerId === fpFarmerId);
+  const selectedFarmerPatti = currentPattis.find(p => p.id === selectedPattiId) ?? currentPattis[0];
+  function chooseFarmer(id: string, selectUnpaid = false) {
+    setFpFarmerId(id);
+    setSelectedPattiId('');
+    setDsSelectedPattiIds(selectUnpaid ? farmerPattis.filter(p => p.farmerId === id && p.balancePayablePaise > 0).map(p => p.id) : []);
+    setDsCustomAmountRs('');
+    setDsReceipt(null);
+    setFpCustomLoanRecoveryRupees('');
+    setFeedback(null);
+  }
   const [fpOwnershipMode, setFpOwnershipMode] = useState<StockOwnershipType>('FARMER_AGENCY');
   const [fpVehicleNo, setFpVehicleNo] = useState<string>('');
   const [fpLines, setFpLines] = useState<DraftFarmerLine[]>([
@@ -507,21 +524,21 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
     },
   ]);
 
-  // Active loan detection for selected Farmer
-  const selectedFarmerLoans = useMemo(
-    () =>
-      loans.filter(
-        (l) =>
-          l.farmerId === fpFarmerId &&
-          l.status === 'ACTIVE' &&
-          l.totalOutstandingAsOfTodayPaise > 0
-      ),
-    [loans, fpFarmerId]
-  );
+  const [dated,setDated] = useState<{id:string;date:string;loans:LoanRecord[];error?:string}>();
+  React.useEffect(()=>{
+    let live=true;
+    if(fpFarmerId && fpDate && fpDate!==businessDate) {
+      setDated(undefined);
+      loadLoans(fpFarmerId,fpDate).then(rows=>{if(live)setDated({id:fpFarmerId,date:fpDate,loans:rows})})
+        .catch(e=>{if(live)setDated({id:fpFarmerId,date:fpDate,loans:[],error:e.message})});
+    }
+    return ()=>{live=false};
+  },[fpFarmerId,fpDate,businessDate,loans]);
+  const datedLoans = fpDate===businessDate ? loans :
+    dated?.id===fpFarmerId && dated.date===fpDate && !dated.error ? dated.loans : null;
+  const selectedFarmerLoans = useMemo(()=> (datedLoans || []).filter(l=>l.farmerId===fpFarmerId &&
+    l.disbursementDate<=fpDate && l.status==='ACTIVE'),[datedLoans,fpFarmerId,fpDate]);
 
-  const primaryActiveLoan = selectedFarmerLoans.length > 0 ? selectedFarmerLoans[selectedFarmerLoans.length - 1] : null;
-
-  // Live Farmer Patti calculation preview
   const fpPreview = useMemo(() => {
     let totalBags = 0;
     let totalNetWeightGrams = 0;
@@ -562,49 +579,10 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
       grossCropAmountPaise - totalOperationalDeductionsPaise
     );
 
-    const loanDuePaise = primaryActiveLoan
-      ? primaryActiveLoan.principalOutstandingPaise + primaryActiveLoan.accruedInterestAsOfTodayPaise
-      : 0;
-
-    let desiredLoanRecoveryPaise = 0;
-    if (primaryActiveLoan && fpRecoverLoan) {
-      desiredLoanRecoveryPaise =
-        fpCustomLoanRecoveryRupees.trim() !== ''
-          ? rupeesToPaise(fpCustomLoanRecoveryRupees)
-          : loanDuePaise;
-    }
-
-    const actualLoanRecoveredPaise = Math.min(
-      desiredLoanRecoveryPaise,
-      netProceedsBeforeLoanPaise,
-      loanDuePaise
-    );
-
-    let principalRecoveredPaise = 0;
-    let interestRecoveredPaise = 0;
-    if (primaryActiveLoan && actualLoanRecoveredPaise > 0) {
-      if (primaryActiveLoan.repaymentOrder === 'INTEREST_FIRST') {
-        interestRecoveredPaise = Math.min(
-          actualLoanRecoveredPaise,
-          primaryActiveLoan.accruedInterestAsOfTodayPaise
-        );
-        principalRecoveredPaise = Math.min(
-          actualLoanRecoveredPaise - interestRecoveredPaise,
-          primaryActiveLoan.principalOutstandingPaise
-        );
-      } else {
-        principalRecoveredPaise = Math.min(
-          actualLoanRecoveredPaise,
-          primaryActiveLoan.principalOutstandingPaise
-        );
-        interestRecoveredPaise = Math.min(
-          actualLoanRecoveredPaise - principalRecoveredPaise,
-          primaryActiveLoan.accruedInterestAsOfTodayPaise
-        );
-      }
-    }
-
-    const carryForwardLoanBalancePaise = Math.max(0, loanDuePaise - actualLoanRecoveredPaise);
+    const requested = fpCustomLoanRecoveryRupees.trim() ? rupeesToPaise(fpCustomLoanRecoveryRupees) : netProceedsBeforeLoanPaise;
+    const {due:loanDuePaise, principal:principalRecoveredPaise, interest:interestRecoveredPaise,
+      recovered:actualLoanRecoveredPaise, remaining:carryForwardLoanBalancePaise} =
+      allocateLoans(selectedFarmerLoans, fpRecoverLoan ? Math.min(netProceedsBeforeLoanPaise, Math.max(0, requested || 0)) : 0);
     const netPayablePaise = Math.max(0, netProceedsBeforeLoanPaise - actualLoanRecoveredPaise);
 
     return {
@@ -633,7 +611,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
     fpWeighmentRupees,
     fpRmcPct,
     fpOtherDedRupees,
-    primaryActiveLoan,
+    selectedFarmerLoans,
     fpRecoverLoan,
     fpCustomLoanRecoveryRupees,
     settings,
@@ -695,9 +673,12 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
 
   const handleSubmitFarmerPatti = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (postingPatti) return;
     setFeedback(null);
     try {
-      const targetFarmerId = fpFarmerId || farmers[0]?.id;
+      setPostingPatti(true);
+      if (!datedLoans) throw new Error('Wait for loan balances on the selected date before posting.');
+      const targetFarmerId = fpFarmerId;
       if (!targetFarmerId) {
         throw new Error('Please register at least one Farmer in Parties & Farmers first.');
       }
@@ -717,6 +698,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
 
       const created = await onCreateFarmerPatti({
         pattiDate: fpDate,
+        idempotencyKey: fpKey,
         farmerId: targetFarmerId,
         ownershipMode: fpOwnershipMode,
         vehicleNo: fpVehicleNo.trim(),
@@ -728,7 +710,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
         mandiFeePaise: fpPreview.mandiFeePaise,
         otherDeductionsPaise: fpPreview.otherDeductionsPaise,
         otherDeductionsLabel: fpOtherDedLabel,
-        linkedLoanId: primaryActiveLoan ? primaryActiveLoan.id : null,
+        linkedLoanId: null,
         recoverLoanInPatti: fpRecoverLoan,
         loanRecoveryOverridePaise:
           fpCustomLoanRecoveryRupees.trim() !== ''
@@ -741,7 +723,11 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
         notes: fpNotes.trim(),
       });
 
-      setSelectedFarmerPatti(created);
+      setFpKey(settlementKey());
+      setSelectedPattiId(created.id);
+      setDsReceipt(null);
+      setDsSelectedPattiIds([]);
+      setDsCustomAmountRs('');
       setFpLines([
         {
           commodityId: stockStatuses[0]?.commodity.id ?? '',
@@ -769,6 +755,8 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
         type: 'error',
         message: err instanceof Error ? err.message : 'Failed to create Farmer Patti',
       });
+    } finally {
+      setPostingPatti(false);
     }
   };
 
@@ -1349,7 +1337,8 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                 <select
                   required
                   value={fpFarmerId}
-                  onChange={(e) => setFpFarmerId(e.target.value)}
+                  disabled={dsSubmitting || postingPatti}
+                  onChange={(e) => chooseFarmer(e.target.value)}
                   className="apple-input w-full"
                 >
                   <option value="">-- Select Farmer --</option>
@@ -1691,17 +1680,17 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
             </div>
 
             {/* Active Farmer Loan Detection & AT-08 Recovery Panel */}
-            {primaryActiveLoan ? (
+            {datedLoans ? <FarmerAccount key={fpFarmerId+fpDate} data={{...farmerData,loans:datedLoans,asOf:fpDate}} id={fpFarmerId}
+              settle={activeUser.permissions.includes(PermissionKey.MANAGE_LOANS) ? settle : undefined}/> : <p>{dated?.error || 'Loading loan balances…'}</p>}
+            {selectedFarmerLoans.length ? (
               <div className="p-4 rounded-2xl bg-blue-50/75 border border-blue-200/80 space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div>
                     <div className="text-xs font-bold text-slate-900">
-                      Active Farmer Loan Detected: {primaryActiveLoan.loanNo} (
-                      {primaryActiveLoan.repaymentOrder})
+                      {selectedFarmerLoans.length} active loans · Oldest first
                     </div>
                     <div className="text-[11px] text-slate-600 font-mono">
-                      Principal Due: {formatINR(primaryActiveLoan.principalOutstandingPaise)} ·
-                      Accrued Interest: {formatINR(primaryActiveLoan.accruedInterestAsOfTodayPaise)}{' '}
+                      Recover up to the available crop proceeds
                       · Total Loan Due: {formatINR(fpPreview.loanDuePaise)}
                     </div>
                   </div>
@@ -1775,7 +1764,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                 >
                   <option value="CASH">Cash Payout (1001)</option>
                   <option value="BANK_TRANSFER">Bank Transfer / NEFT (1002)</option>
-                  <option value="CREDIT_PAYABLE">Keep as Farmer Payable (2001)</option>
+                  <option value="CREDIT_PAYABLE">Hold balance for farmer · settle later (2001)</option>
                 </select>
               </div>
 
@@ -1827,13 +1816,13 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                   </strong>
                 </div>
                 <div className="text-sm font-bold text-slate-900">
-                  Net Payable to Farmer: {formatINR(fpPreview.netPayablePaise)}
+                  {fpPaymentMode === 'CREDIT_PAYABLE' ? 'Hold for farmer' : 'Pay farmer now'} · {formatINR(fpPreview.netPayablePaise)}
                 </div>
               </div>
 
               <button
                 type="submit"
-                disabled={!canCreateBills}
+                disabled={!canCreateBills || !datedLoans || postingPatti}
                 className="px-6 py-3 rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-500 disabled:opacity-40 transition-all shadow-xs whitespace-nowrap"
               >
                 Finalize & Print Farmer Patti
@@ -1974,6 +1963,10 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                     </span>
                     <span>{formatINR(selectedFarmerPatti.netPayablePaise)}</span>
                   </div>
+                  <div className="flex flex-wrap justify-between gap-2 text-xs">
+                    <span>Paid {formatINR(selectedFarmerPatti.amountPaidNowPaise)}</span>
+                    <strong>Still owed to farmer {formatINR(selectedFarmerPatti.balancePayablePaise)}</strong>
+                  </div>
                   {selectedFarmerPatti.carryForwardLoanBalancePaise > 0 && (
                     <div className="mt-2 p-2.5 rounded-xl bg-amber-50 border border-amber-200/80 flex justify-between text-amber-900 font-semibold">
                       <span className="font-sans">
@@ -1989,20 +1982,20 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
             {/* Recent Farmer Pattis List */}
             <div className="glass-panel rounded-3xl p-6 space-y-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Settled Farmer Pattis ({farmerPattis.length})
+                Pattis for this farmer ({currentPattis.length})
               </h3>
-              {farmerPattis.length === 0 ? (
+              {currentPattis.length === 0 ? (
                 <p className="text-xs text-slate-500 py-6 text-center">
                   No Farmer Pattis settled yet. Complete the form on the left to issue your first
                   `SGT-FP` settlement.
                 </p>
               ) : (
                 <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                  {farmerPattis.map((fp) => (
+                  {currentPattis.map((fp) => (
                     <button
                       key={fp.id}
                       type="button"
-                      onClick={() => setSelectedFarmerPatti(fp)}
+                      onClick={() => setSelectedPattiId(fp.id)}
                       className={`w-full text-left p-3.5 rounded-2xl border transition-all flex items-center justify-between ${
                         selectedFarmerPatti?.id === fp.id
                           ? 'bg-blue-50/80 border-blue-300'
@@ -2063,17 +2056,9 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                   Select Farmer with Finalized Unpaid Pattis
                 </label>
                 <select
-                  value={dsFarmerId}
-                  onChange={(e) => {
-                    const fid = e.target.value;
-                    setDsFarmerId(fid);
-                    const eligible = farmerPattis
-                      .filter((p) => p.farmerId === fid && p.balancePayablePaise > 0)
-                      .map((p) => p.id);
-                    setDsSelectedPattiIds(eligible);
-                    setDsCustomAmountRs('');
-                    setDsReceipt(null);
-                  }}
+                  value={fpFarmerId}
+                  disabled={dsSubmitting || postingPatti}
+                  onChange={(e) => chooseFarmer(e.target.value, true)}
                   className="apple-input w-full text-xs"
                 >
                   <option value="">-- Choose Farmer for Direct Settlement --</option>
@@ -2093,10 +2078,10 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                 </select>
               </div>
 
-              {dsFarmerId &&
+              {fpFarmerId &&
                 (() => {
                   const farmerUnpaidPattis = farmerPattis.filter(
-                    (p) => p.farmerId === dsFarmerId && p.balancePayablePaise > 0
+                    (p) => p.farmerId === fpFarmerId && p.balancePayablePaise > 0
                   );
                   const chosenPattis = farmerUnpaidPattis.filter((p) =>
                     dsSelectedPattiIds.includes(p.id)
@@ -2125,12 +2110,16 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                     0
                   );
 
+                  const previouslyPaid = chosenPattis.reduce((sum, p) => sum + p.amountPaidNowPaise, 0);
+                  const payoutPaise = dsCustomAmountRs.trim()
+                    ? rupeesToPaise(dsCustomAmountRs)
+                    : aggFinalNetPayable;
+                  const invalidPayout = !Number.isSafeInteger(payoutPaise) || payoutPaise <= 0 || payoutPaise > aggFinalNetPayable;
+
                   if (farmerUnpaidPattis.length === 0) {
                     return (
                       <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
-                        Premature / duplicate settlement prevented: No finalized Farmer Pattis with
-                        unpaid balance exist for this farmer. Finalize a Farmer Patti with
-                        `Keep as Farmer Payable (2001)` first.
+                        No unpaid Pattis for this farmer.
                       </div>
                     );
                   }
@@ -2139,7 +2128,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                     <div className="space-y-3 text-xs">
                       <div className="space-y-1.5">
                         <div className="text-[11px] font-bold text-slate-600">
-                          Finalized Farmer Pattis Included ({chosenPattis.length} /{' '}
+                          Select Pattis to pay ({chosenPattis.length} /{' '}
                           {farmerUnpaidPattis.length}):
                         </div>
                         {farmerUnpaidPattis.map((fp) => {
@@ -2202,11 +2191,19 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                               <span>-{formatINR(aggOther)}</span>
                             </div>
                             <div className="flex justify-between text-blue-700">
-                              <span className="font-sans">
-                                Less: Loan Principal & Interest Recovered:
-                              </span>
-                              <span>-{formatINR(aggLoanP + aggLoanI)}</span>
+                              <span>Loan principal recovered</span>
+                              <span>-{formatINR(aggLoanP)}</span>
                             </div>
+                            <div className="flex justify-between text-blue-700">
+                              <span>Interest recovered</span>
+                              <span>-{formatINR(aggLoanI)}</span>
+                            </div>
+                            {previouslyPaid > 0 && (
+                              <div className="flex justify-between">
+                                <span>Previously paid</span>
+                                <span>-{formatINR(previouslyPaid)}</span>
+                              </div>
+                            )}
                             <div className="flex justify-between pt-2 border-t border-slate-200 text-sm font-extrabold text-emerald-800">
                               <span className="font-sans">Final Net Payable Amount:</span>
                               <span>{formatINR(aggFinalNetPayable)}</span>
@@ -2275,22 +2272,23 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                             </div>
                           )}
 
+                          {invalidPayout && (
+                            <p role="alert">Enter a payment above zero and up to {formatINR(aggFinalNetPayable)}.</p>
+                          )}
                           <button
                             type="button"
-                            disabled={!canCreateBills || dsSubmitting || !onDirectSettleFarmerPattis}
+                            disabled={!canCreateBills || dsSubmitting || invalidPayout || !onDirectSettleFarmerPattis}
                             onClick={async () => {
                               if (!onDirectSettleFarmerPattis || dsSubmitting) return;
                               setDsSubmitting(true);
                               setFeedback(null);
                               try {
-                                const amtPaise = dsCustomAmountRs.trim()
-                                  ? rupeesToPaise(dsCustomAmountRs)
-                                  : aggFinalNetPayable;
                                 const receipt = await onDirectSettleFarmerPattis({
-                                  farmerId: dsFarmerId,
+                                  farmerId: fpFarmerId,
+                                  idempotencyKey: dsKey,
                                   pattiIds: chosenPattis.map((p) => p.id),
                                   settlementDate: dsSettlementDate,
-                                  settlementAmountPaise: amtPaise,
+                                  settlementAmountPaise: payoutPaise,
                                   paymentMode: dsPaymentMode,
                                   bankAccountId:
                                     dsPaymentMode === 'BANK'
@@ -2298,6 +2296,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                                       : null,
                                   notes: dsNotes.trim() || 'Direct Settlement of Farmer Patti(s)',
                                 });
+                                setDsKey(settlementKey());
                                 setDsReceipt(receipt);
                                 setDsSelectedPattiIds([]);
                                 setDsCustomAmountRs('');
@@ -2321,11 +2320,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                           >
                             {dsSubmitting
                               ? 'Completing Settlement...'
-                              : `Complete Direct Settlement (${formatINR(
-                                  dsCustomAmountRs.trim()
-                                    ? rupeesToPaise(dsCustomAmountRs)
-                                    : aggFinalNetPayable
-                                )})`}
+                              : `Complete Direct Settlement (${formatINR(payoutPaise)})`}
                           </button>
                         </>
                       )}
@@ -2334,7 +2329,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                 })()}
 
               {/* Printable Direct Settlement Receipt */}
-              {dsReceipt && (
+              {dsReceipt && dsReceipt.farmerId === fpFarmerId && (
                 <div className="p-4 rounded-2xl bg-emerald-50/90 border border-emerald-300 space-y-2 text-xs">
                   <div className="flex items-center justify-between border-b border-emerald-200 pb-2">
                     <div>
@@ -2364,22 +2359,38 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
                       <span>{formatINR(dsReceipt.grossCropValuePaise)}</span>
                     </div>
                     <div className="flex justify-between">
-                      <span>Total Deductions + Loan Recovery:</span>
+                      <span>Crop deductions</span>
                       <span>
                         -
                         {formatINR(
                           dsReceipt.commissionDeductionPaise +
                             dsReceipt.hamaliDeductionPaise +
                             dsReceipt.vehicleRentAndWeighmentPaise +
-                            dsReceipt.mandiAndOtherDeductionsPaise +
-                            dsReceipt.loanPrincipalRecoveredPaise +
-                            dsReceipt.loanInterestRecoveredPaise
+                            dsReceipt.mandiAndOtherDeductionsPaise
                         )}
                       </span>
                     </div>
+                    <div className="flex justify-between">
+                      <span>Loan principal recovered</span>
+                      <span>-{formatINR(dsReceipt.loanPrincipalRecoveredPaise)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Interest recovered</span>
+                      <span>-{formatINR(dsReceipt.loanInterestRecoveredPaise)}</span>
+                    </div>
+                    {dsReceipt.previouslyPaidPaise > 0 && (
+                      <div className="flex justify-between">
+                        <span>Previously paid</span>
+                        <span>-{formatINR(dsReceipt.previouslyPaidPaise)}</span>
+                      </div>
+                    )}
                     <div className="flex justify-between font-bold text-emerald-900 pt-1 border-t border-emerald-200">
                       <span>Paid Now ({dsReceipt.paymentMode}):</span>
                       <span>{formatINR(dsReceipt.settlementAmountPaidPaise)}</span>
+                    </div>
+                    <div className="flex justify-between font-bold">
+                      <span>Remaining on these Pattis</span>
+                      <span>{formatINR(dsReceipt.remainingBalancePayablePaise)}</span>
                     </div>
                   </div>
                 </div>

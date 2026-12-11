@@ -31,17 +31,25 @@ npm run dev
   ```
 
 ### Database & Migration Management
-- By default, SQLite stores data in `sgt_production.db` (override via `SGT_DB_PATH`).
-- To purge any legacy/sample data while keeping all schema tables intact:
-  ```bash
-  npm run db:purge-sample-data
-  ```
+- SQLite uses `sgt_database.sqlite` unless `SGT_DB_PATH` is set. A configured `DATABASE_URL` selects PostgreSQL.
+- The reset operation is restricted to disposable in-memory test fixtures. The application has no HTTP reset route.
+- Set a persistent random `SGT_BACKUP_SECRET` of at least 32 characters on every server instance. Keep a separate secure copy. Losing this key makes encrypted exports unrecoverable.
+- In Operations, use **Download verified encrypted backup**. The V2 file contains all business tables, identity data and password hashes. Login sessions are excluded. Protect it accordingly.
+- Restore a V2 file with the same secret using `npm run db:restore -- snapshot.json recovered.sqlite`. This creates a new SQLite file and refuses to overwrite an existing one. Verify the recovered accounts before any cutover. Older redacted V1 snapshots cannot restore missing records.
+
+### Farmer accounts
+1. Enter the agreed due date when disbursing a loan. For an existing loan, use **Loans, Cash & Bank → Set due date**.
+2. Select a farmer in Farmer Patti or open their statement in Parties. Expand each loan to see the dated disbursement, repayments and crop recoveries. Interest is calculated through the selected date. The due date is informational.
+3. Crop recovery applies net proceeds oldest loan first, respecting principal-first or interest-first schedules. Automatic recovery on manual schedules uses principal first. Choose **Hold balance for farmer** to leave the surplus payable. Use **Direct Settlement** for a partial or full payout later.
+4. Use **Receive cash or return held cash** for a separate cash receipt. Any excess after loan recovery credits farmer payables. Record a cash return there. Never enter crop proceeds again as a cash receipt.
+5. Open **Khata Book → Farmer Khata** for the farmer's individual statement. DR is due to SGT and CR is due to the farmer. The running balance covers posted movements. Unposted interest appears separately in the loan total.
 
 ---
 
 ## 3. Administrator Guide (Initial Bootstrap & Configuration)
 1. **First-Time Owner Bootstrap**:
-   - On an empty database, create the initial `OWNER` account via the First-Time Setup screen (`POST /api/users`).
+   - On an empty database set `SGT_INITIAL_OWNER` and a unique `SGT_INITIAL_PASSWORD` of at least 12 characters before startup. Remove the provisioning values after first login.
+   - If the previous default owner still has the published password, startup requires `SGT_INITIAL_PASSWORD` to replace it and invalidates that account's sessions. Already changed passwords are preserved.
 2. **Company Profile & Rule Settings (`Settings & Rules` tab)**:
    - Configure Company Legal Name, Kannada Title (`ಶ್ರೀ ಗುರು ಟ್ರೇಡರ್ಸ್`), APMC Yard Code, GSTIN, and Financial Year (`2025-26`).
    - Confirm **Interest Calculation Rules (`DR-01`)**: Method (`SIMPLE` / `COMPOUND`), Default Annual Rate (bps), Day-Count Basis (`ACT_365` / `ACT_360`), and Loan Recovery Order (`PRINCIPAL_FIRST` / `INTEREST_FIRST`).
@@ -70,4 +78,4 @@ npm run dev
    - Record operational expenses, owner capital/drawings (`DR-12`), APMC/govt fees, chit funds, and insurance commitments (`SGT-EX-*`).
 5. **Day Close, Validation & Backup (`Ops, GST & Day Close`)**:
    - Review the **Error & Validation Dashboard (`AT-13`)** and **Day-End Report (`AT-16`)**.
-   - Lock the business day (**Close Day**, `AT-15`) and generate a **Checksummed Backup Snapshot (`SGT-BK-*`, `AT-18`)**, then run **Verify Integrity** to confirm SHA-256 and Trial Balance (`Dr === Cr`) invariants.
+   - Close the day and download a verified encrypted V2 backup.

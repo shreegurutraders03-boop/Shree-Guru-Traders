@@ -1,3 +1,5 @@
+import { settlementKey } from '../shared/loanAllocation';
+import { type CashSettlement } from './FarmerAccount';
 import React, { useState } from 'react';
 import {
   AlertTriangle,
@@ -30,6 +32,8 @@ import { formatDateDDMMYYYY, formatINR, rupeesToPaise } from '../shared/math';
 import { LanguageCode } from '../shared/i18n';
 
 interface CashBankAndLoansViewProps {
+  onSetDueDate: (id:string,dueDate:string)=>Promise<void>;
+  settle: CashSettlement;
   lang: LanguageCode;
   activeUser: UserProfile;
   businessDate: string;
@@ -99,6 +103,7 @@ interface CashBankAndLoansViewProps {
   onDisburseFarmerLoan: (payload: {
     farmerId: string;
     disbursementDate: string;
+    dueDate?: string | null;
     principalPaise: number;
     paymentMode: LoanPaymentMode;
     bankAccountId?: string | null;
@@ -123,6 +128,7 @@ interface CashBankAndLoansViewProps {
 type SubTab = 'LOANS' | 'BANKS_TRANSFERS' | 'CHEQUES' | 'RECONCILIATION';
 
 export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
+  onSetDueDate, settle,
   lang,
   activeUser,
   businessDate,
@@ -152,6 +158,8 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
   // --- Farmer Loan Disbursement State (AT-02, AT-03) ---
   const [showLoanForm, setShowLoanForm] = useState<boolean>(false);
   const [loanFarmerId, setLoanFarmerId] = useState<string>(farmers[0]?.id || '');
+  const [dueDate, setDueDate] = useState('');
+  const [recoveryKey,setSettlementKey] = useState(()=>settlementKey());
   const [loanDate, setLoanDate] = useState<string>(businessDate);
   const [loanPrincipalRupees, setLoanPrincipalRupees] = useState<string>('');
   const [loanRatePercent, setLoanRatePercent] = useState<string>('0');
@@ -248,6 +256,7 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
       await onDisburseFarmerLoan({
         farmerId: loanFarmerId || farmers[0]?.id || '',
         disbursementDate: loanDate,
+        dueDate: dueDate || null,
         principalPaise: rupeesToPaise(loanPrincipalRupees || '0'),
         paymentMode: loanPaymentMode,
         bankAccountId:
@@ -258,6 +267,7 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
       });
       setShowLoanForm(false);
       setLoanPrincipalRupees('');
+      setDueDate('');
       setLoanRefNo('');
       setLoanNotes('');
       setFeedback({
@@ -327,30 +337,17 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
       if (recoveryPaise <= 0) {
         throw new Error('Please enter a valid recovery amount greater than zero.');
       }
-      let remainingToAllocate = recoveryPaise;
-      for (const loan of farmerActiveLoans) {
-        if (remainingToAllocate <= 0) break;
-        const loanTotalDue = loan.totalOutstandingAsOfTodayPaise;
-        const allocateToThis = Math.min(remainingToAllocate, loanTotalDue);
-        await onRecordLoanRepayment(loan.id, {
-          repaymentDate: recoverDate,
-          amountPaise: allocateToThis,
-          paymentMode: recoverPaymentMode,
-          bankAccountId: recoverPaymentMode !== 'CASH' ? recoverBankAccountId : null,
-          referenceNo: recoverRefNo.trim() || undefined,
-          allocationOverride: RepaymentAllocationOrder.INTEREST_FIRST,
-          notes: recoverNotes.trim() || `Recover Loan + Interest for ${loan.farmerName} (${loan.loanNo})`,
-        });
-        remainingToAllocate -= allocateToThis;
-      }
-
+      const result = await settle({ farmerId:selectedFarmerForRecovery, amountPaise:recoveryPaise, date:recoverDate,
+        paymentMode:recoverPaymentMode, bankAccountId:recoverBankAccountId, notes:recoverNotes,
+        referenceNo:recoverRefNo, key:recoveryKey, refund:false });
+      setSettlementKey(settlementKey());
       setShowRecoverModal(false);
       setRecoverAmountRupees('');
       setRecoverRefNo('');
       setRecoverNotes('');
       setFeedback({
         type: 'success',
-        message: `Successfully recovered ${formatINR(recoveryPaise)} against loans for ${farmerActiveLoans[0]?.farmerName || 'farmer'}.`,
+        message: `Recovered ${formatINR(result.recoveredPaise)} · Held ${formatINR(result.heldPaise)} for ${farmerActiveLoans[0]?.farmerName || 'farmer'}.`,
       });
     } catch (err) {
       setFeedback({
@@ -762,6 +759,9 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
                   />
                 </div>
 
+                <label className="text-xs font-medium text-slate-600">Loan due date (optional)
+                  <input className="apple-input mt-1 w-full" type="date" min={loanDate} value={dueDate} onChange={e=>setDueDate(e.target.value)}/>
+                </label>
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
                     Principal Amount (₹)
@@ -790,7 +790,6 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
                     <option value="CASH">Cash Disbursement (AT-02)</option>
                     <option value="BANK_TRANSFER">Bank Transfer / NEFT (AT-03)</option>
                     <option value="UPI">UPI Instant Transfer (AT-03)</option>
-                    <option value="CHEQUE">Cheque Disbursement</option>
                   </select>
                 </div>
 
@@ -894,8 +893,8 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
                     <th className="py-3 px-4 font-semibold text-slate-700">Farmer Name</th>
                     <th className="py-3 px-3 font-semibold text-slate-700">Loan Date</th>
                     <th className="py-3 px-3 font-semibold text-slate-700 text-right">Original Loan Amount (Principal)</th>
-                    <th className="py-3 px-3 font-semibold text-slate-700 text-right">S. Interest (Simple Interest)</th>
-                    <th className="py-3 px-3 font-semibold text-slate-700 text-right">Total Amount (Principal + Interest)</th>
+                    <th className="py-3 px-3 font-semibold text-slate-700 text-right">Interest due</th>
+                    <th className="py-3 px-3 font-semibold text-slate-700 text-right">Original principal + all interest</th>
                     <th className="py-3 px-3 font-semibold text-slate-700 text-right">Outstanding Balance</th>
                     <th className="py-3 px-3 font-semibold text-slate-700 text-center">Status</th>
                     <th className="py-3 px-4 font-semibold text-slate-700 text-right">Actions</th>
@@ -904,7 +903,7 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
                 <tbody className="divide-y divide-slate-200/50">
                   {loans.map((ln) => {
                     const simpleInterestPaise = ln.accruedInterestAsOfTodayPaise || 0;
-                    const totalAmountPaise = ln.principalPaise + simpleInterestPaise;
+                    const totalAmountPaise = ln.principalPaise + ln.interestPaidPaise + simpleInterestPaise;
                     const outstandingBalancePaise = ln.totalOutstandingAsOfTodayPaise;
 
                     return (
@@ -915,7 +914,25 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
                         </td>
                         <td className="py-3 px-3 font-mono text-slate-700">
                           <div>{formatDateDDMMYYYY(ln.disbursementDate)}</div>
-                          <div className="text-[10px] text-slate-400">{(ln.interestRateBps / 100).toFixed(2)}% SI</div>
+                          <div>{ln.dueDate ? 'Due '+formatDateDDMMYYYY(ln.dueDate) : 'No due date set'}</div>
+                          {canDisburseLoans && ln.status==='ACTIVE' && <details>
+                            <summary className="cursor-pointer text-blue-700">Set due date</summary>
+                            <form onSubmit={async e=>{
+                              e.preventDefault();
+                              const form=e.currentTarget;
+                              try {
+                                await onSetDueDate(ln.id,String(new FormData(form).get('dueDate')));
+                                form.closest('details')?.removeAttribute('open');
+                                setFeedback({type:'success',message:'Updated due date for '+ln.loanNo});
+                              } catch (err) {
+                                setFeedback({type:'error',message:err instanceof Error ? err.message : 'Could not update due date'});
+                              }
+                            }}>
+                              <input type="date" name="dueDate" aria-label={'Due date for '+ln.loanNo} required min={ln.disbursementDate} defaultValue={ln.dueDate || ''}/>
+                              <button className="ml-2 text-blue-700">Save</button>
+                            </form>
+                          </details>}
+                          <div className="text-[10px] text-slate-400">{(ln.interestRateBps / 100).toFixed(2)}% {ln.rateUnit} · {ln.interestMethod}</div>
                         </td>
                         <td className="py-3 px-3 text-right font-mono font-semibold text-slate-800">
                           {formatINR(ln.principalPaise)}
@@ -1128,7 +1145,7 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
                         <div>
                           <div className="flex items-center justify-between mb-1">
                             <label className="text-xs font-semibold text-slate-700">
-                              Amount Recovered (₹)
+                              Cash or bank receipt (₹) · Excess held for farmer
                             </label>
                             <button
                               type="button"
@@ -1161,7 +1178,6 @@ export const CashBankAndLoansView: React.FC<CashBankAndLoansViewProps> = ({
                           >
                             <option value="CASH">Cash in Hand (1001)</option>
                             <option value="BANK_TRANSFER">Bank Transfer / UPI (1002)</option>
-                            <option value="CHEQUE">Cheque Collection</option>
                           </select>
                         </div>
 

@@ -1,3 +1,4 @@
+import { type FarmerData, type CashSettlement } from './components/FarmerAccount';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -106,7 +107,7 @@ export default function App() {
   const [inAppChangeSuccess, setInAppChangeSuccess] = useState(false);
   const [inAppChangeLoading, setInAppChangeLoading] = useState(false);
 
-  const [activeUserId, setActiveUserId] = useState<string>('USR-ADMIN-ROHIT');
+  const [activeUserId, setActiveUserId] = useState<string>('');
   const [activeUser, setActiveUser] = useState<UserProfile | null>(null);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [settings, setSettings] = useState<CompanySettings | null>(null);
@@ -147,6 +148,7 @@ export default function App() {
   });
   const [bankAccounts, setBankAccounts] = useState<BankAccountRecord[]>([]);
   const [cheques, setCheques] = useState<ChequeRecord[]>([]);
+  const [credits, setCredits] = useState<Record<string,number>>({});
   const [loans, setLoans] = useState<LoanRecord[]>([]);
   const [loanTransactions, setLoanTransactions] = useState<LoanTransactionRecord[]>([]);
   const [farmerPattis, setFarmerPattis] = useState<FarmerPattiRecord[]>([]);
@@ -167,12 +169,10 @@ export default function App() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  const apiFetch = async (url: string, options: RequestInit = {}, overrideUserId?: string) => {
-    const uid = overrideUserId ?? activeUserId;
+  const apiFetch = async (url: string, options: RequestInit = {}) => {
     const currentToken = sessionToken || localStorage.getItem('sgt_session_token');
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      'x-sgt-user-id': uid,
       ...(currentToken ? { 'x-sgt-session-token': currentToken } : {}),
       ...((options.headers as Record<string, string>) || {}),
     };
@@ -192,7 +192,7 @@ export default function App() {
     return data;
   };
 
-  const loadBootstrap = async (uid?: string, tokenOverride?: string) => {
+  const loadBootstrap = async (tokenOverride?: string) => {
     try {
       setError(null);
       const usedToken = tokenOverride ?? sessionToken ?? localStorage.getItem('sgt_session_token');
@@ -201,7 +201,7 @@ export default function App() {
         setLoading(false);
         return;
       }
-      const data = await apiFetch('/api/bootstrap', {}, uid);
+      const data = await apiFetch('/api/bootstrap', {headers:{'x-sgt-session-token':usedToken}});
       setActiveUser(data.activeUser);
       if (data.activeUser?.id) {
         setActiveUserId(data.activeUser.id);
@@ -223,6 +223,7 @@ export default function App() {
       setBankAccounts(data.bankAccounts || []);
       setCheques(data.cheques || []);
       setLoans(data.loans || []);
+      setCredits(data.farmerCashCredits || {});
       setLoanTransactions(data.loanTransactions || []);
       setFarmerPattis(data.farmerPattis || []);
       setKharidiPattis(data.kharidiPattis || []);
@@ -247,7 +248,7 @@ export default function App() {
     const saved = localStorage.getItem('sgt_session_token');
     if (saved) {
       setSessionToken(saved);
-      loadBootstrap(undefined, saved);
+      loadBootstrap(saved);
     } else {
       setLoading(false);
       setIsAuthenticated(false);
@@ -260,7 +261,7 @@ export default function App() {
     setActiveUserId(user.id);
     setActiveUser(user);
     setIsAuthenticated(true);
-    await loadBootstrap(user.id, token);
+    await loadBootstrap(token);
   };
 
   const handleLogout = async () => {
@@ -309,17 +310,13 @@ export default function App() {
         setInAppCurrPassword('');
         setInAppNewPassword('');
         setInAppConfirmPassword('');
+        void handleLogout();
       }, 1500);
     } catch (err) {
       setInAppChangeErr(err instanceof Error ? err.message : 'Failed to change password.');
     } finally {
       setInAppChangeLoading(false);
     }
-  };
-
-  const handleSelectActiveUser = async (newUserId: string) => {
-    setActiveUserId(newUserId);
-    await loadBootstrap(newUserId);
   };
 
   const handleCreateUser = async (payload: {
@@ -333,9 +330,7 @@ export default function App() {
       method: 'POST',
       body: JSON.stringify(payload),
     });
-    const nextUserId = data.user?.id || activeUserId;
-    setActiveUserId(nextUserId);
-    await loadBootstrap(nextUserId);
+    await loadBootstrap();
   };
 
   const handleSaveSettings = async (
@@ -698,6 +693,7 @@ export default function App() {
   const handleDisburseFarmerLoan = async (payload: {
     farmerId: string;
     disbursementDate: string;
+    dueDate?: string | null;
     principalPaise: number;
     paymentMode: LoanPaymentMode;
     bankAccountId?: string | null;
@@ -866,22 +862,22 @@ export default function App() {
     await loadBootstrap();
   };
 
-  const handleCreateBackup = async (): Promise<SystemBackupSnapshot> => {
+  const handleCreateBackup = async () => {
     const data = await apiFetch('/api/system/backup', {
       method: 'POST',
     });
     await loadBootstrap();
-    return data.snapshot as SystemBackupSnapshot;
+    return data;
   };
 
-  const handleVerifyBackup = async (snapshot: SystemBackupSnapshot) => {
-    const data = await apiFetch('/api/system/verify-backup', {
-      method: 'POST',
-      body: JSON.stringify({ snapshot }),
-    });
-    return data.verification;
+  const farmerData: FarmerData = {loans, transactions: loanTransactions, credits, pattis: farmerPattis, asOf: businessDate};
+  const settleCash: CashSettlement = async input => {
+    const result = await apiFetch('/api/farmers/settle-cash', {method:'POST', body: JSON.stringify(input)});
+    await loadBootstrap();
+    return result;
   };
-
+  const loadLoans = async (id: string, date: string) =>
+    (await apiFetch('/api/loans?' + new URLSearchParams({farmerId:id, asOfDate:date}))).loans;
   const cashInHandAccount = khata.accounts.find((a) => a.code === '1001');
   const cashInHandBalancePaise = cashInHandAccount
     ? (cashInHandAccount.totalDebitPaise || 0) - (cashInHandAccount.totalCreditPaise || 0)
@@ -1086,27 +1082,7 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-3 shrink-0">
-          {users.length > 0 && (
-            <div className="inline-flex items-center gap-2 h-9 px-3 bg-white rounded-xl border border-slate-300 shadow-xs hover:border-slate-400 transition-colors">
-              <User className="w-4 h-4 text-blue-600 shrink-0" />
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider whitespace-nowrap">Role:</span>
-              <div className="relative inline-flex items-center">
-                <select
-                  aria-label="Switch Active User Role"
-                  value={activeUserId}
-                  onChange={(e) => handleSelectActiveUser(e.target.value)}
-                  className="appearance-none bg-transparent text-xs font-bold text-slate-900 pr-5 pl-1 py-1 focus:outline-none cursor-pointer leading-normal"
-                >
-                  {users.map((u) => (
-                    <option key={u.id} value={u.id} className="text-slate-900 bg-white py-1">
-                      {u.role} — {u.username}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="w-3.5 h-3.5 text-slate-500 pointer-events-none absolute right-0" />
-              </div>
-            </div>
-          )}
+          <span className="text-xs font-semibold">{activeUser?.fullName} · {activeUser?.role}</span>
 
           <div className="inline-flex items-center gap-1 h-9 p-1 bg-slate-200/80 rounded-xl border border-slate-300/80 shadow-xs">
             <button
@@ -1210,6 +1186,7 @@ export default function App() {
 
             {activeSection === 'pattis' && (
               <PattiAndBillingView
+                farmerData={farmerData} settle={settleCash} loadLoans={loadLoans}
                 lang={lang}
                 activeUser={activeUser}
                 businessDate={businessDate}
@@ -1235,6 +1212,7 @@ export default function App() {
 
             {activeSection === 'parties' && (
               <PartiesAndFarmersView
+                farmerData={farmerData}
                 parties={parties}
                 activeUser={activeUser}
                 businessDate={businessDate}
@@ -1250,6 +1228,7 @@ export default function App() {
 
             {activeSection === 'loans_bank' && (
               <CashBankAndLoansView
+                settle={settleCash}
                 lang={lang}
                 activeUser={activeUser}
                 businessDate={businessDate}
@@ -1266,6 +1245,10 @@ export default function App() {
                 onAddStatementLines={handleAddStatementLines}
                 onFetchStatementLines={handleFetchStatementLines}
                 onReconcileBankStatement={handleReconcileBankStatement}
+                onSetDueDate={async (id,dueDate)=>{
+                  await apiFetch('/api/loans/'+encodeURIComponent(id)+'/due-date',{method:'PUT',body:JSON.stringify({dueDate})});
+                  await loadBootstrap();
+                }}
                 onDisburseFarmerLoan={handleDisburseFarmerLoan}
                 onRecordLoanRepayment={handleRecordLoanRepayment}
               />
@@ -1273,6 +1256,7 @@ export default function App() {
 
             {activeSection === 'khata' && (
               <KhataBookView
+                farmerData={farmerData} loadLedger={handleLoadPartyLedger}
                 lang={lang}
                 activeUser={activeUser}
                 businessDate={businessDate}
@@ -1307,7 +1291,6 @@ export default function App() {
                 onSendSms={handleSendSms}
                 onRetrySms={handleRetrySms}
                 onCreateBackup={handleCreateBackup}
-                onVerifyBackup={handleVerifyBackup}
               />
             )}
 
@@ -1339,7 +1322,6 @@ export default function App() {
                 activeUser={activeUser}
                 kycSample={kycSample}
                 lang={lang}
-                onSelectActiveUser={handleSelectActiveUser}
                 onCreateUser={handleCreateUser}
                 onToggleUnmaskKyc={handleToggleUnmaskKyc}
                 onUpdateUserPermissions={handleUpdateUserPermissions}

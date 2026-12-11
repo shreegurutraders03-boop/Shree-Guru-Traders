@@ -1,3 +1,4 @@
+import { FarmerPages, type FarmerData } from './FarmerAccount';
 import React, { useState } from 'react';
 import {
   ArrowLeftRight,
@@ -21,6 +22,8 @@ import { formatDateDDMMYYYY, formatPaiseToRupees, rupeesToPaise } from '../share
 import { LanguageCode } from '../shared/i18n';
 
 interface KhataBookViewProps {
+  farmerData: FarmerData;
+  loadLedger: (id: string) => Promise<import("../shared/types").PartyLedgerStatement>;
   lang: LanguageCode;
   activeUser: UserProfile;
   businessDate: string;
@@ -50,6 +53,7 @@ interface KhataBookViewProps {
 }
 
 export const KhataBookView: React.FC<KhataBookViewProps> = ({
+  farmerData, loadLedger,
   lang,
   activeUser,
   businessDate,
@@ -58,7 +62,7 @@ export const KhataBookView: React.FC<KhataBookViewProps> = ({
   onPostJournalEntry,
   onReverseJournalEntry,
 }) => {
-  const [activeTab, setActiveTab] = useState<'JOURNAL' | 'ACCOUNTS'>('JOURNAL');
+  const [activeTab, setActiveTab] = useState<'JOURNAL' | 'ACCOUNTS' | 'FARMERS'>('JOURNAL');
   const [filterAccountCode, setFilterAccountCode] = useState<string>('ALL');
   const [isPostModalOpen, setIsPostModalOpen] = useState<boolean>(false);
 
@@ -169,7 +173,8 @@ export const KhataBookView: React.FC<KhataBookViewProps> = ({
         </div>
 
         <div className="flex items-center gap-3">
-          <div className="segmented-control">
+          <div className="segmented-control flex-wrap">
+            <button type="button" onClick={()=>setActiveTab('FARMERS')} className={'segmented-item text-xs '+(activeTab==='FARMERS'?'segmented-item-active':'')}>Farmer Khata</button>
             <button
               type="button"
               onClick={() => setActiveTab('JOURNAL')}
@@ -262,7 +267,7 @@ export const KhataBookView: React.FC<KhataBookViewProps> = ({
         </div>
       </div>
 
-      {activeTab === 'ACCOUNTS' ? (
+      {activeTab === 'FARMERS' ? <FarmerPages data={farmerData} parties={parties} load={loadLedger}/> : activeTab === 'ACCOUNTS' ? (
         <div className="glass-panel overflow-hidden">
           <div className="p-4 border-b border-slate-200/80 flex items-center justify-between">
             <div className="flex items-center gap-2">

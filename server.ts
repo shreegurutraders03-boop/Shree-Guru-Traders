@@ -24,7 +24,8 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    // Keep the server bundle outside the HTTP asset surface.
+    app.use('/assets', express.static(path.join(distPath, 'assets')));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });

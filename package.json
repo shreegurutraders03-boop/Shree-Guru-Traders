@@ -9,7 +9,7 @@
     "build": "node node_modules/vite/bin/vite.js build && node -e \"import('esbuild').then(e=>e.build({entryPoints:['server.ts'],bundle:true,platform:'node',format:'esm',packages:'external',outfile:'dist/server.mjs'}))\"",
     "preview": "node node_modules/vite/bin/vite.js preview",
     "test": "node node_modules/vitest/vitest.mjs run",
-    "db:migrate:purge": "node node_modules/tsx/dist/cli.mjs src/server/migrations/001_purge_sample_data.ts",
+    "db:restore": "node node_modules/tsx/dist/cli.mjs src/server/restore.ts",
     "db:migrate:supabase": "node node_modules/tsx/dist/cli.mjs src/server/migrations/002_sqlite_to_supabase.ts",
     "clean": "rm -rf dist server.js",
     "lint": "node node_modules/typescript/bin/tsc --noEmit"

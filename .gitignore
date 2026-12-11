@@ -6,7 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
-tests/
+tests/*
+!tests/farmer_accounts.test.ts
+!tests/client_bug_reports.test.ts
+!tests/chunk7_8_9.test.ts
 .antigravity/
 .aistudio/
 .vscode/

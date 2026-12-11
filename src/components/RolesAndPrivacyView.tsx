@@ -31,7 +31,6 @@ interface RolesAndPrivacyViewProps {
   activeUser: UserProfile;
   kycSample: KycSampleRecord;
   lang: LanguageCode;
-  onSelectActiveUser: (userId: string) => Promise<void>;
   onCreateUser: (payload: {
     username: string;
     password: string;
@@ -118,7 +117,6 @@ export const RolesAndPrivacyView: React.FC<RolesAndPrivacyViewProps> = ({
   activeUser,
   kycSample,
   lang,
-  onSelectActiveUser,
   onCreateUser,
   onToggleUnmaskKyc,
   onUpdateUserPermissions,
@@ -282,17 +280,7 @@ export const RolesAndPrivacyView: React.FC<RolesAndPrivacyViewProps> = ({
               <UserCheck className="w-5 h-5 text-blue-600" />
               <div>
                 <label className="block text-[11px] text-slate-500">Active Staff Session</label>
-                <select
-                  value={activeUser.id}
-                  onChange={(e) => onSelectActiveUser(e.target.value)}
-                  className="mt-0.5 bg-transparent text-xs font-semibold text-slate-900 focus:outline-none cursor-pointer"
-                >
-                  {users.map((u) => (
-                    <option key={u.id} value={u.id}>
-                      {u.fullName} [{u.role}]
-                    </option>
-                  ))}
-                </select>
+                <span>{activeUser.fullName} · {activeUser.role}</span>
               </div>
             </div>
           )}

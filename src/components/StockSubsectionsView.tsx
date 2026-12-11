@@ -50,6 +50,9 @@ interface StockSubsectionsCommonProps {
   dalaliKharidiPattis?: DalaliKharidiPattiRecord[];
   cashCreditBills?: CashCreditBillRecord[];
   onCreateCommodity: (payload: {
+    qrCode?: string;
+    purchaseGstBps?: number;
+    salesGstBps?: number;
     code: string;
     nameEn: string;
     nameKn: string;
@@ -156,6 +159,7 @@ export const CommodityMasterSubsection: React.FC<StockSubsectionsCommonProps> = 
         cmd.nameEn.toLowerCase().includes(q) ||
         cmd.nameKn.toLowerCase().includes(q) ||
         cmd.code.toLowerCase().includes(q) ||
+        cmd.qrCode?.toLowerCase().includes(q) ||
         cmd.gradeVariety.toLowerCase().includes(q) ||
         cmd.hsnCode.toLowerCase().includes(q)
       );
@@ -169,7 +173,7 @@ export const CommodityMasterSubsection: React.FC<StockSubsectionsCommonProps> = 
       'Local Name',
       'Unit',
       'GST / HSN Code',
-      'GST %',
+      'Purchase GST %', 'Sales GST %', 'QR Code',
       'Internal ID / Code',
       'Status',
       'Opening Stock (Q)',
@@ -184,7 +188,7 @@ export const CommodityMasterSubsection: React.FC<StockSubsectionsCommonProps> = 
         c.nameKn || '-',
         'Q (Quintal)',
         c.hsnCode || '-',
-        `${gstPct}%`,
+        String((c.purchaseGstBps ?? gstPct*100)/100), String((c.salesGstBps ?? gstPct*100)/100), c.qrCode || c.code,
         `SGT-${c.code}-${c.id.slice(-4)}`,
         c.status,
         (s.openingWeightGrams / 100_000).toFixed(2),
@@ -248,6 +252,9 @@ export const CommodityMasterSubsection: React.FC<StockSubsectionsCommonProps> = 
     try {
       await onCreateCommodity({
         code: resolvedCode,
+        qrCode: qrCodeVal.trim() || resolvedCode,
+        purchaseGstBps: Math.round(purchaseGst * 100),
+        salesGstBps: Math.round(salesGst * 100),
         nameEn: trimmedName,
         nameKn: localName.trim() || trimmedName,
         gradeVariety: varietyGrade.trim(),
@@ -569,9 +576,9 @@ export const CommodityMasterSubsection: React.FC<StockSubsectionsCommonProps> = 
                       <td className="py-3.5 px-3 font-mono text-slate-600">
                         {cmd.hsnCode || '—'}
                       </td>
-                      <td className="py-3.5 px-3 font-mono text-slate-700">{totalGstPct}%</td>
+                      <td className="py-3.5 px-3 font-mono text-slate-700">Buy {(cmd.purchaseGstBps ?? totalGstPct*100)/100}% · Sell {(cmd.salesGstBps ?? totalGstPct*100)/100}%</td>
                       <td className="py-3.5 px-3 font-mono text-[11px] text-slate-500">
-                        {internalIdDisplay}
+                        {internalIdDisplay}<br/>QR {cmd.qrCode || cmd.code}
                       </td>
                       <td className="py-3.5 px-4 text-right">
                         <div className="inline-flex items-center gap-2">

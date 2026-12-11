@@ -371,8 +371,8 @@ export function calculateInterest(input: InterestCalculationInput): InterestCalc
   // If within grace period and totalDays <= graceDays, interest is 0
   const isWithinGrace = graceDays > 0 && totalDays <= graceDays;
 
-  const events: Array<{ date: string; repaymentPaise: number; note?: string }> = [
-    ...sortedRepayments.map((r) => ({ date: r.date, repaymentPaise: r.amountPaise, note: r.note })),
+  const events: Array<{ date: string; repaymentPaise: number; note?: string; principalComponentPaise?: number; interestComponentPaise?: number }> = [
+    ...sortedRepayments.map((r) => ({ ...r, repaymentPaise: r.amountPaise })),
     { date: input.endDate, repaymentPaise: 0, note: 'Settlement / Calculation End Date' },
   ];
 
@@ -405,7 +405,12 @@ export function calculateInterest(input: InterestCalculationInput): InterestCalc
 
     if (ev.repaymentPaise > 0) {
       let remainingRepayment = ev.repaymentPaise;
-      if (input.repaymentAllocationOrder === RepaymentAllocationOrder.PRINCIPAL_FIRST) {
+      if (ev.principalComponentPaise !== undefined && ev.interestComponentPaise !== undefined) {
+        allocatedPrincipal = ev.principalComponentPaise;
+        allocatedInterest = ev.interestComponentPaise;
+        currentPrincipalPaise = Math.max(0, currentPrincipalPaise - allocatedPrincipal);
+        currentUnpaidInterestPaise = Math.max(0, currentUnpaidInterestPaise - allocatedInterest);
+      } else if (input.repaymentAllocationOrder === RepaymentAllocationOrder.PRINCIPAL_FIRST) {
         allocatedPrincipal = Math.min(currentPrincipalPaise, remainingRepayment);
         currentPrincipalPaise -= allocatedPrincipal;
         remainingRepayment -= allocatedPrincipal;
@@ -446,8 +451,8 @@ export function calculateInterest(input: InterestCalculationInput): InterestCalc
   }
 
   const roundedInterestPaise = applyRounding(totalInterestAccruedPaise, input.roundingMode);
-  const roundingDelta = roundedInterestPaise - totalInterestAccruedPaise;
-  const finalInterestOutstanding = Math.max(0, currentUnpaidInterestPaise + roundingDelta);
+
+  const finalInterestOutstanding = Math.max(0, roundedInterestPaise - totalInterestPaidPaise);
   const totalOutstanding = currentPrincipalPaise + finalInterestOutstanding;
 
   return {

@@ -113,6 +113,7 @@ export interface DbQueryExecutor {
 }
 
 export interface DbClient extends DbQueryExecutor {
+  readonly testFixture?: boolean;
   close(): Promise<void>;
 }
 
@@ -176,11 +177,11 @@ class SqliteTxExecutor implements DbQueryExecutor {
   }
 }
 
-class SqliteDbClient implements DbClient {
+export class SqliteDbClient implements DbClient {
   public readonly dialect = 'sqlite' as const;
   private txChain: Promise<void> = Promise.resolve();
 
-  constructor(private readonly raw: Database.Database) {}
+  constructor(private readonly raw: Database.Database, readonly testFixture: boolean) {}
 
   public async get<T = Record<string, unknown>>(
     sql: string,
@@ -359,12 +360,12 @@ export async function createDatabase(dbFilePathOrUrl?: string): Promise<DbClient
   }
   rawDb.pragma('foreign_keys = ON');
 
-  const client = new SqliteDbClient(rawDb);
+  const client = new SqliteDbClient(rawDb, resolvedPath === ':memory:' && process.env.NODE_ENV === 'test');
   await initializeSchemaAndBaseline(client);
   return client;
 }
 
-async function initializeSchemaAndBaseline(db: DbClient): Promise<void> {
+export async function initializeSchemaAndBaseline(db: DbClient): Promise<void> {
   const schemaDdl = `
     CREATE TABLE IF NOT EXISTS schema_migrations (
       id TEXT PRIMARY KEY,
@@ -1141,6 +1142,10 @@ async function initializeSchemaAndBaseline(db: DbClient): Promise<void> {
     }
   };
 
+  await ensureColumn('loans', 'due_date', 'TEXT');
+  await ensureColumn('commodities', 'qr_code', 'TEXT');
+  await ensureColumn('commodities', 'purchase_gst_bps', 'INTEGER');
+  await ensureColumn('commodities', 'sales_gst_bps', 'INTEGER');
   await ensureColumn('commodities', 'stock_tracking_mode', "TEXT NOT NULL DEFAULT 'BOTH'");
   await ensureColumn('commodities', 'gst_applicable_default', 'INTEGER NOT NULL DEFAULT 0');
   await ensureColumn('commodities', 'cgst_rate_bps', 'INTEGER NOT NULL DEFAULT 0');
@@ -1299,25 +1304,29 @@ async function initializeSchemaAndBaseline(db: DbClient): Promise<void> {
     await db.run(insertAccountSql, acc.id, acc.code, acc.en, acc.kn, acc.type, acc.sub, nowIso);
   }
 
-  // In non-test environments, ensure default administrator account (rohit / Password@123) exists
-  if (process.env.NODE_ENV !== 'test') {
-    const adminExists = await db.get<{ id: string }>('SELECT id FROM users WHERE username = ?', 'rohit');
-    if (!adminExists) {
-      const adminPerms = JSON.stringify(Object.values(PermissionKey));
-      await db.run(
-        `INSERT INTO users (
-          id, username, password_hash, full_name, role, permissions_json,
-          can_view_sensitive_kyc, status, last_login_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 1, 'ACTIVE', NULL, ?)
-        ON CONFLICT (username) DO NOTHING`,
-        'USR-ADMIN-ROHIT',
-        'rohit',
-        hashPassword('Password@123'),
-        'Rohit (Administrator)',
-        UserRole.OWNER,
-        adminPerms,
-        nowIso
-      );
+  // Retire the previously published seed credential without overwriting a changed password.
+  if (!db.testFixture) {
+    const legacy = await db.get<{id:string;password_hash:string}>('SELECT id,password_hash FROM users WHERE id = ?', 'USR-ADMIN-ROHIT');
+    if (legacy && verifyPassword('Password@123', legacy.password_hash)) {
+      const replacement = process.env.SGT_INITIAL_PASSWORD;
+      await db.run('DELETE FROM user_sessions WHERE user_id = ?',legacy.id);
+      if (!replacement || replacement.length < 12) {
+        throw new Error('Legacy default owner password detected. Set SGT_INITIAL_PASSWORD (12+ characters) to replace it before startup.');
+      }
+      await db.run('UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?',hashPassword(replacement),legacy.id,legacy.password_hash);
+    }
+  }
+  // One-time, operator-controlled provisioning. Never re-create an owner in a populated store.
+  if (!db.testFixture && !(await db.get('SELECT id FROM users LIMIT 1'))) {
+    const username = process.env.SGT_INITIAL_OWNER?.trim();
+    const password = process.env.SGT_INITIAL_PASSWORD;
+    if (username && password && password.length >= 12) {
+      await db.run(`INSERT INTO users (id, username, password_hash, full_name, role, permissions_json,
+        can_view_sensitive_kyc, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 1, 'ACTIVE', ?)
+        ON CONFLICT (id) DO NOTHING`, 'INITIAL-OWNER', username, hashPassword(password),
+        username, UserRole.OWNER, JSON.stringify(Object.values(PermissionKey)), nowIso);
+    } else {
+      console.warn('No users provisioned. Set SGT_INITIAL_OWNER and SGT_INITIAL_PASSWORD (12+ characters) and restart.');
     }
   }
 }

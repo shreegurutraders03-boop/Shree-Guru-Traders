@@ -95,14 +95,13 @@ interface OperationsReportsAndDayCloseViewProps {
     simulateProviderFailure: boolean;
   }) => Promise<void>;
   onRetrySms: (smsId: string) => Promise<void>;
-  onCreateBackup: () => Promise<SystemBackupSnapshot>;
-  onVerifyBackup: (snapshot: SystemBackupSnapshot) => Promise<{
+  onCreateBackup: () => Promise<{snapshot: SystemBackupSnapshot; verification: {
     valid: boolean;
     checksumMatches: boolean;
     trialBalanceVerified: boolean;
     verifiedTableCount: number;
     totalRecordsVerified: number;
-  }>;
+  }}>;
 }
 
 type SubTab = 'collections' | 'expenses' | 'reports' | 'dayclose_system';
@@ -132,7 +131,6 @@ export const OperationsReportsAndDayCloseView: React.FC<
   onSendSms,
   onRetrySms,
   onCreateBackup,
-  onVerifyBackup,
 }) => {
   const [subTab, setSubTab] = useState<SubTab>('collections');
   const [statusBanner, setStatusBanner] = useState<{
@@ -463,7 +461,7 @@ export const OperationsReportsAndDayCloseView: React.FC<
                 </label>
                 <select
                   value={colBuyerId}
-                  onChange={(e) => setColBuyerId(e.target.value)}
+                  onChange={(e) => { setColBuyerId(e.target.value); setColTargetBillId(''); }}
                   className="apple-input w-full text-xs"
                   required
                 >
@@ -595,7 +593,6 @@ export const OperationsReportsAndDayCloseView: React.FC<
                   <option value="CASH">Cash (Main Galla)</option>
                   <option value="BANK_TRANSFER">NEFT / RTGS / IMPS</option>
                   <option value="UPI">UPI</option>
-                  <option value="CHEQUE">Cheque</option>
                 </select>
               </div>
               {colPaymentMode !== 'CASH' && (
@@ -855,7 +852,6 @@ export const OperationsReportsAndDayCloseView: React.FC<
                   <option value="CASH">Cash (Main Galla)</option>
                   <option value="BANK_TRANSFER">Bank Transfer</option>
                   <option value="UPI">UPI</option>
-                  <option value="CHEQUE">Cheque</option>
                 </select>
               </div>
               <div>
@@ -1394,7 +1390,7 @@ export const OperationsReportsAndDayCloseView: React.FC<
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="w-5 h-5 text-blue-600" />
                   <h2 className="text-base font-bold text-slate-900">
-                    Checksummed Backup & Restore Integrity Verifier (AT-18)
+                    Encrypted database backup
                   </h2>
                 </div>
                 <div className="flex flex-wrap gap-3">
@@ -1404,9 +1400,14 @@ export const OperationsReportsAndDayCloseView: React.FC<
                     onClick={async () => {
                       setBusy(true);
                       try {
-                        const snap = await onCreateBackup();
+                        const {snapshot:snap,verification:ver} = await onCreateBackup();
+                        if (!ver.valid) throw new Error('Integrity check failed. No file saved.');
+                        const link = document.createElement('a');
+                        link.href = URL.createObjectURL(new Blob([JSON.stringify(snap)],{type:'application/json'}));
+                        link.download = 'SGT-' + snap.createdAt.replaceAll(':','-') + '.json';
+                        link.click();
+                        setTimeout(()=>URL.revokeObjectURL(link.href),30000);
                         setLastBackup(snap);
-                        const ver = await onVerifyBackup(snap);
                         setBackupVerification(ver);
                         setStatusBanner({
                           type: 'success',
@@ -1427,7 +1428,7 @@ export const OperationsReportsAndDayCloseView: React.FC<
                     className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold inline-flex items-center gap-2"
                   >
                     <Download className="w-4 h-4" />
-                    Generate & Verify Database Backup Snapshot
+                    Download verified encrypted backup
                   </button>
                 </div>
 

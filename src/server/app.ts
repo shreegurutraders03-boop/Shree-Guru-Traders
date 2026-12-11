@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import express, { Request, Response } from 'express';
 import { CorePlatformService } from './services/coreService';
 import { DbClient, getBootstrapSystemActor } from './db';
-import { runPurgeSampleDataMigration } from './migrations/001_purge_sample_data';
 import { calculateInterest } from '../shared/math';
 import {
   DayCountConvention,
@@ -19,7 +18,15 @@ import {
 export function createApiApp(db: DbClient): express.Express {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
+  const parseJson = express.json({limit:'1mb'});
+  const parseBackup = express.json({limit:'32mb'});
+  app.use(async (req,res,next)=>{
+    if (req.method !== 'POST' || req.path !== '/api/system/verify-backup') return parseJson(req,res,next);
+    try {
+      coreService.requirePermission(await resolveActor(req), PermissionKey.EXPORT_SENSITIVE_DATA);
+      return parseBackup(req,res,next);
+    } catch (err) { return handleError(res,err); }
+  });
 
   // Defensive Security Headers Middleware (CSP, X-Content-Type-Options, X-Frame-Options, Referrer-Policy)
   app.use((_req, res, next) => {
@@ -64,14 +71,11 @@ export function createApiApp(db: DbClient): express.Express {
 
   const coreService = new CorePlatformService(db);
 
-  // Resolve active user from X-SGT-Session-Token or X-SGT-User-Id header.
-  // Falls back to bootstrap system actor only when users table is completely empty.
+  // Only isolated in-memory fixtures may bypass the session check.
   // Rejects missing, invalid, or spoofed credentials with AUTHENTICATION_FAILED.
   async function resolveActor(req: Request): Promise<UserProfile> {
-    const allUsers = await coreService.listUsers();
-    if (allUsers.length === 0) {
-      return getBootstrapSystemActor();
-    }
+    const allUsers = db.testFixture ? await coreService.listUsers() : [];
+    if (db.testFixture && !allUsers.length) return getBootstrapSystemActor();
 
     const sessionToken = req.header('x-sgt-session-token');
     if (sessionToken && sessionToken.trim()) {
@@ -88,7 +92,7 @@ export function createApiApp(db: DbClient): express.Express {
       throw new Error('AUTHENTICATION_FAILED: Invalid or expired session token.');
     }
 
-    const headerUserId = req.header('x-sgt-user-id');
+    const headerUserId = db.testFixture ? req.header('x-sgt-user-id') : undefined;
     if (headerUserId && headerUserId.trim()) {
       const cleanId = headerUserId.trim();
       const user = await coreService.getUserById(cleanId);
@@ -105,7 +109,7 @@ export function createApiApp(db: DbClient): express.Express {
     }
 
     throw new Error(
-      'AUTHENTICATION_FAILED: Authentication required. Header x-sgt-session-token or x-sgt-user-id missing.'
+      'AUTHENTICATION_FAILED: Sign in with a valid session.'
     );
   }
 
@@ -208,6 +212,7 @@ export function createApiApp(db: DbClient): express.Express {
         cheques,
         loans,
         loanTransactions,
+        farmerCashCredits: await coreService.farmerCashCredits(),
         farmerPattis,
         kharidiPattis,
         dalaliVikriPattis,
@@ -238,16 +243,6 @@ export function createApiApp(db: DbClient): express.Express {
     }
   });
 
-  app.post('/api/admin/migrations/purge-sample-data', async (req, res) => {
-    try {
-      const actor = await resolveActor(req);
-      coreService.requirePermission(actor, PermissionKey.MANAGE_SETTINGS);
-      const report = await runPurgeSampleDataMigration(db);
-      res.json({ report });
-    } catch (err) {
-      handleError(res, err);
-    }
-  });
 
   // Stock Status, Commodity Master & Stock Movements (SRS Section 6.1, 6.3, 6.4)
   app.get('/api/stock/status', async (req, res) => {
@@ -266,53 +261,61 @@ export function createApiApp(db: DbClient): express.Express {
   app.post('/api/stock/commodities', async (req, res) => {
     try {
       const actor = await resolveActor(req);
-      const created = await coreService.createCommodity({
-        code: String(req.body.code || ''),
-        nameEn: String(req.body.nameEn || ''),
-        nameKn: String(req.body.nameKn || ''),
-        gradeVariety: String(req.body.gradeVariety || ''),
-        hsnCode: String(req.body.hsnCode || ''),
-        referenceBagWeightKg:
-          req.body.referenceBagWeightKg !== undefined &&
-          req.body.referenceBagWeightKg !== null &&
-          req.body.referenceBagWeightKg !== ''
-            ? Number(req.body.referenceBagWeightKg)
-            : null,
-        lowStockThresholdQuintals: Number(req.body.lowStockThresholdQuintals ?? 0),
-        standardRatePerQuintalPaise: Number(req.body.standardRatePerQuintalPaise ?? 0),
-        stockTrackingMode: req.body.stockTrackingMode,
-        gstApplicableDefault: Boolean(req.body.gstApplicableDefault),
-        cgstRateBps: Number(req.body.cgstRateBps ?? 0),
-        sgstRateBps: Number(req.body.sgstRateBps ?? 0),
-        igstRateBps: Number(req.body.igstRateBps ?? 0),
-        commissionRateBps: Number(req.body.commissionRateBps ?? 0),
-        hamaliPerBagPaise: Number(req.body.hamaliPerBagPaise ?? 0),
-        actor,
-      });
-
-      const openingQtyQ = Number(req.body.openingQuantityQuintals ?? 0);
-      if (openingQtyQ > 0) {
-        const openingGrams = Math.round(openingQtyQ * 100_000);
-        const openingRatePaise = Number(
-          req.body.openingRatePerQuintalPaise ?? req.body.standardRatePerQuintalPaise ?? 0
-        );
-        const godownLoc = String(req.body.godownLocation || 'MANDI').trim();
-        await coreService.recordStockMovement({
-          commodityId: created.id,
-          transactionDate: String(req.body.openingDate || new Date().toISOString().slice(0, 10)),
-          direction: 'OPENING',
-          ownershipType: 'SGT_OWNED',
-          bags: Number(req.body.openingBags ?? Math.max(1, Math.round(openingQtyQ * 2))),
-          weightGrams: openingGrams,
-          ratePerQuintalPaise: openingRatePaise,
-          partyName: `Opening Stock (${godownLoc})`,
-          referenceBillNo: `OPN-${created.code}`,
-          idempotencyKey: `OPENING-STOCK-${created.id}`,
-          reason: `Opening Stock in ${godownLoc}`,
+      const created = await db.transaction(async tx => {
+        const service = new CorePlatformService(tx);
+        const created = await service.createCommodity({
+          qrCode: String(req.body.qrCode || '').trim(),
+          purchaseGstBps: req.body.purchaseGstBps,
+          salesGstBps: req.body.salesGstBps,
+          code: String(req.body.code || ''),
+          nameEn: String(req.body.nameEn || ''),
+          nameKn: String(req.body.nameKn || ''),
+          gradeVariety: String(req.body.gradeVariety || ''),
+          hsnCode: String(req.body.hsnCode || ''),
+          referenceBagWeightKg:
+            req.body.referenceBagWeightKg !== undefined &&
+            req.body.referenceBagWeightKg !== null &&
+            req.body.referenceBagWeightKg !== ''
+              ? Number(req.body.referenceBagWeightKg)
+              : null,
+          lowStockThresholdQuintals: Number(req.body.lowStockThresholdQuintals ?? 0),
+          standardRatePerQuintalPaise: Number(req.body.standardRatePerQuintalPaise ?? 0),
+          stockTrackingMode: req.body.stockTrackingMode,
+          gstApplicableDefault: Boolean(req.body.gstApplicableDefault),
+          cgstRateBps: Number(req.body.cgstRateBps ?? 0),
+          sgstRateBps: Number(req.body.sgstRateBps ?? 0),
+          igstRateBps: Number(req.body.igstRateBps ?? 0),
+          commissionRateBps: Number(req.body.commissionRateBps ?? 0),
+          hamaliPerBagPaise: Number(req.body.hamaliPerBagPaise ?? 0),
           actor,
         });
-      }
 
+        const openingQtyQ = Number(req.body.openingQuantityQuintals ?? 0);
+        if (!Number.isFinite(openingQtyQ) || openingQtyQ < 0 || (created.referenceBagWeightKg !== null && !(created.referenceBagWeightKg > 0)))
+          throw new Error('Invalid opening quantity or bag weight.');
+        if (openingQtyQ > 0) {
+          const openingGrams = Math.round(openingQtyQ * 100_000);
+          const openingRatePaise = Number(
+            req.body.openingRatePerQuintalPaise ?? req.body.standardRatePerQuintalPaise ?? 0
+          );
+          const godownLoc = String(req.body.godownLocation || req.body.openingStorageLocation || 'MANDI').trim();
+          await service.recordStockMovement({
+            commodityId: created.id,
+            transactionDate: String(req.body.openingDate || new Date().toISOString().slice(0, 10)),
+            direction: 'OPENING',
+            ownershipType: 'SGT_OWNED',
+            bags: Number(req.body.openingBags ?? Math.ceil(openingGrams / ((created.referenceBagWeightKg || 50) * 1000))),
+            weightGrams: openingGrams,
+            ratePerQuintalPaise: openingRatePaise,
+            partyName: `Opening Stock (${godownLoc})`,
+            referenceBillNo: `OPN-${created.code}`,
+            idempotencyKey: `OPENING-STOCK-${created.id}`,
+            reason: `Opening Stock in ${godownLoc}`,
+            actor,
+          });
+        }
+        return created;
+      });
       res.json({
         commodity: created,
         stockStatuses: await coreService.listCommodityStockStatus(),
@@ -896,6 +899,7 @@ export function createApiApp(db: DbClient): express.Express {
           `PERMISSION_DENIED: Role "${actor.role}" lacks permission to post manual journal entries.`
         );
       }
+      if (['FARMER_DEPOSIT','FARMER_REFUND'].includes(req.body.sourceType)) throw new Error('Use farmer settlement.');
       const entry = await coreService.postJournalEntry({
         transactionDate: String(
           req.body.transactionDate || new Date().toISOString().slice(0, 10)
@@ -1101,14 +1105,29 @@ export function createApiApp(db: DbClient): express.Express {
     }
   });
 
+  app.post('/api/farmers/settle-cash', async (req, res) => {
+    try {
+      const actor = await resolveActor(req);
+      const b = req.body;
+      const result = await coreService.settleFarmerCash({
+        farmerId: String(b.farmerId || ''), date: String(b.date || ''), amountPaise: Number(b.amountPaise),
+        key: String(b.key || '').trim(), refund: b.refund === true, paymentMode: b.paymentMode,
+        bankAccountId: b.bankAccountId, notes: b.notes, referenceNo: b.referenceNo, actor,
+      });
+      res.json(result);
+    } catch (err) { handleError(res, err); }
+  });
+
   app.get('/api/loans', async (req, res) => {
     try {
       const actor = await resolveActor(req);
       const farmerId = req.query.farmerId ? String(req.query.farmerId) : undefined;
       const asOfDate = req.query.asOfDate ? String(req.query.asOfDate) : undefined;
+      const loans = await coreService.listLoans(farmerId, asOfDate);
+      const ids = new Set(loans.map(l=>l.id));
       res.json({
-        loans: await coreService.listLoans(farmerId, asOfDate),
-        loanTransactions: await coreService.listLoanTransactions(),
+        loans,
+        loanTransactions: (await coreService.listLoanTransactions()).filter(t=>ids.has(t.loanId) && (!asOfDate || t.transactionDate <= asOfDate)),
       });
     } catch (err) {
       handleError(res, err);
@@ -1123,6 +1142,7 @@ export function createApiApp(db: DbClient): express.Express {
         disbursementDate: String(
           req.body.disbursementDate || new Date().toISOString().slice(0, 10)
         ),
+        dueDate: req.body.dueDate ? String(req.body.dueDate) : null,
         principalPaise: Number(req.body.principalPaise || 0),
         paymentMode: req.body.paymentMode || 'CASH',
         bankAccountId: req.body.bankAccountId ? String(req.body.bankAccountId) : null,
@@ -1146,6 +1166,13 @@ export function createApiApp(db: DbClient): express.Express {
     } catch (err) {
       handleError(res, err);
     }
+  });
+
+  app.put('/api/loans/:id/due-date', async (req,res)=>{
+    try {
+      await coreService.setLoanDueDate(req.params.id, String(req.body.dueDate || ''), await resolveActor(req));
+      res.json({success:true});
+    } catch (err) { handleError(res,err); }
   });
 
   app.post('/api/loans/:id/repayments', async (req, res) => {
@@ -1915,7 +1942,8 @@ export function createApiApp(db: DbClient): express.Express {
     try {
       const actor = await resolveActor(req);
       const snapshot = await coreService.createSystemBackupSnapshot(actor);
-      res.json({ snapshot });
+      const verification = coreService.verifyBackupSnapshotIntegrity({snapshot, actor});
+      res.json({ snapshot, verification });
     } catch (err) {
       handleError(res, err);
     }

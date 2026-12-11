@@ -1,3 +1,5 @@
+import { backupTables, encryptRows, readBackup } from '../backup';
+import { allocateLoans } from '../../shared/loanAllocation';
 import crypto from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DbQueryExecutor } from '../db';
@@ -421,14 +423,18 @@ export class CorePlatformService {
     }
 
     // If changing own password, verify current password unless admin override
-    if (isSelf && params.currentPasswordPlain !== undefined) {
+    if (isSelf) {
+      if (!params.currentPasswordPlain) throw new Error('AUTHENTICATION_FAILED: Current password required.');
       if (!verifyPassword(params.currentPasswordPlain, String(userRow.password_hash))) {
         throw new Error('AUTHENTICATION_FAILED: Current password does not match.');
       }
     }
 
     const newHash = hashPassword(params.newPasswordPlain);
-    (await this.execDb.run('UPDATE users SET password_hash = ? WHERE id = ?', newHash, params.targetUserId));
+    await this.execDb.transaction(async tx => {
+      await tx.run('UPDATE users SET password_hash = ? WHERE id = ?', newHash, params.targetUserId);
+      await tx.run('DELETE FROM user_sessions WHERE user_id = ?', params.targetUserId);
+    });
 
     (await this.recordAuditLog({
       entityType: 'USER_ACCOUNT',
@@ -918,6 +924,9 @@ export class CorePlatformService {
         code: String(cRow.code),
         nameEn: String(cRow.name_en),
         nameKn: String(cRow.name_kn),
+        qrCode: String(cRow.qr_code || cRow.code),
+        purchaseGstBps: Number(cRow.purchase_gst_bps ?? (Number(cRow.cgst_rate_bps) + Number(cRow.sgst_rate_bps))),
+        salesGstBps: Number(cRow.sales_gst_bps ?? (Number(cRow.cgst_rate_bps) + Number(cRow.sgst_rate_bps))),
         gradeVariety: String(cRow.grade_variety),
         hsnCode: String(cRow.hsn_code),
         defaultUnit: (cRow.default_unit as WeightUnit) || WeightUnit.QUINTAL,
@@ -975,6 +984,11 @@ export class CorePlatformService {
           openingBags += bagsDelta;
           openingWeightGrams += weightDelta;
           openingValuePaise += totalVal;
+        } else if (direction === 'GOODS_IN' && String(m.id).startsWith('MOV-REV-')) {
+          // Undo the sale without treating its selling price as a new acquisition cost.
+          goodsOutBags -= bagsDelta;
+          goodsOutWeightGrams -= weightDelta;
+          goodsOutSalesValuePaise -= totalVal;
         } else if (direction === 'GOODS_IN') {
           goodsInBags += bagsDelta;
           goodsInWeightGrams += weightDelta;
@@ -1078,6 +1092,9 @@ export class CorePlatformService {
   }
 
   public async createCommodity(params: {
+    qrCode?: string;
+    purchaseGstBps?: number;
+    salesGstBps?: number;
     code: string;
     nameEn: string;
     nameKn: string;
@@ -1102,6 +1119,11 @@ export class CorePlatformService {
       this.requirePermission(params.actor, PermissionKey.MANAGE_SETTINGS);
     }
 
+    const defaultGst = (params.cgstRateBps ?? 0) + (params.sgstRateBps ?? 0);
+    const purchaseGstBps = params.purchaseGstBps ?? defaultGst;
+    const salesGstBps = params.salesGstBps ?? defaultGst;
+    if (![purchaseGstBps,salesGstBps].every(rate => Number.isInteger(rate) && rate >= 0 && rate <= 10000))
+      throw new Error('GST rate must be between 0 and 100 percent.');
     const nameEnTrimmed = (params.nameEn || '').trim();
     if (!nameEnTrimmed) {
       throw new Error('Commodity English name is required.');
@@ -1159,6 +1181,9 @@ export class CorePlatformService {
         params.hamaliPerBagPaise ?? 0,
         nowIso));
 
+    const qrCode = params.qrCode || code;
+    await this.execDb.run('UPDATE commodities SET qr_code = ?, purchase_gst_bps = ?, sales_gst_bps = ? WHERE id = ?',
+      qrCode, purchaseGstBps, salesGstBps, id);
     (await this.recordAuditLog({
       entityType: 'COMMODITY_MASTER',
       entityId: id,
@@ -1171,7 +1196,7 @@ export class CorePlatformService {
 
     return {
       id,
-      code,
+      code, qrCode, purchaseGstBps, salesGstBps,
       nameEn: params.nameEn.trim(),
       nameKn: params.nameKn.trim() || params.nameEn.trim(),
       gradeVariety: params.gradeVariety.trim(),
@@ -2504,6 +2529,8 @@ export class CorePlatformService {
     return await this.execDb.transaction(async (tx) =>
       this.txStorage.run(tx, async () => {
       const original = (await this.getJournalEntryById(params.entryId));
+      if (['FARMER_DEPOSIT','FARMER_REFUND','FARMER_PATTI','LOAN_REPAYMENT','LOAN_DISBURSEMENT'].includes(original.sourceType))
+        throw new Error('A linked farmer transaction cannot be reversed separately from its source.');
       if (original.status === 'REVERSED' || original.reversedByEntryId) {
         throw new Error(`Journal entry ${original.entryNo} has already been reversed.`);
       }
@@ -2755,9 +2782,11 @@ export class CorePlatformService {
       FROM journal_lines jl
       JOIN journal_entries je ON je.id = jl.journal_entry_id
       JOIN accounts a ON a.id = jl.account_id
-      WHERE jl.party_id = ?
-      ORDER BY je.transaction_date ASC, je.created_at ASC, jl.line_no ASC
-    `, party.id)) as Array<Record<string, unknown>>;
+      LEFT JOIN expenses_commitments ex ON ex.journal_entry_id = COALESCE(je.reversal_of_entry_id, je.id)
+      WHERE jl.party_id = ? AND (COALESCE(ex.is_restricted_personal, 0) = 0 OR ? = 1)
+      ORDER BY je.transaction_date ASC, je.created_at ASC, je.entry_no ASC, jl.line_no ASC
+    `, party.id, params.actor.role === UserRole.OWNER || params.actor.role === UserRole.ACCOUNTANT ||
+      params.actor.permissions.includes(PermissionKey.VIEW_SENSITIVE_KYC) ? 1 : 0)) as Array<Record<string, unknown>>;
 
     let openingSignedPaise = 0; // Positive = DR (Receivable from party), Negative = CR (Payable to party)
     let periodTotalDebitPaise = 0;
@@ -2776,8 +2805,16 @@ export class CorePlatformService {
 
     for (const r of allLineRows) {
       const txnDate = String(r.transaction_date);
-      const dr = Number(r.debit_paise || 0);
-      const cr = Number(r.credit_paise || 0);
+      if (params.toDate && txnDate > params.toDate) continue;
+      // Both sides of a Patti are tagged. Only the loan and payable control lines change the farmer balance.
+      const isPatti = ['FARMER_PATTI','DALALI_VIKRI_PATTI'].includes(String(r.source_type));
+      const detailOnly = (party.partyType === 'FARMER' && ['1001','1002'].includes(String(r.account_code))) ||
+        (isPatti && !['1201','2001'].includes(String(r.account_code))) ||
+        (r.ledger_bucket === 'LOAN_INTEREST' && r.account_code === '4003');
+      const dr = detailOnly ? 0 : Number(r.debit_paise || 0);
+      const cr = detailOnly ? 0 : Number(r.credit_paise || 0);
+      if (isPatti && ['5001','1101'].includes(String(r.account_code))) cropProceedsCr += Number(r.debit_paise);
+      if (isPatti && r.ledger_bucket === 'DEDUCTIONS') deductionsDr += Number(r.credit_paise);
       const bucket = r.ledger_bucket as LedgerBucket;
 
       if (bucket === 'LOAN_PRINCIPAL') {
@@ -2787,7 +2824,7 @@ export class CorePlatformService {
         loanInterestDr += dr;
         loanInterestCr += cr;
       } else {
-        if (bucket === 'CROP_PROCEEDS') cropProceedsCr += cr;
+        if (!isPatti && bucket === 'CROP_PROCEEDS') cropProceedsCr += cr;
         if (bucket === 'DEDUCTIONS') deductionsDr += dr;
         tradeNetSigned += dr - cr;
       }
@@ -2797,15 +2834,14 @@ export class CorePlatformService {
         runningSignedPaise = openingSignedPaise;
         continue;
       }
-      if (params.toDate && txnDate > params.toDate) {
-        continue;
-      }
+
 
       periodTotalDebitPaise += dr;
       periodTotalCreditPaise += cr;
       runningSignedPaise += dr - cr;
 
       statementLines.push({
+        detailOnly,
         lineId: String(r.id),
         journalEntryId: String(r.journal_entry_id),
         entryNo: String(r.entry_no),
@@ -2815,7 +2851,7 @@ export class CorePlatformService {
         accountCode: String(r.account_code),
         accountNameEn: String(r.account_name_en),
         ledgerBucket: bucket,
-        narration: String(r.line_note || r.narration),
+        narration: detailOnly ? `${r.line_note || r.narration} · ${Number(r.debit_paise) ? 'Dr' : 'Cr'} ₹${((Number(r.debit_paise) + Number(r.credit_paise))/100).toFixed(2)} (detail)` : String(r.line_note || r.narration),
         debitPaise: dr,
         creditPaise: cr,
         cashDirection: r.cash_direction as CashFlowDirection,
@@ -3446,7 +3482,7 @@ export class CorePlatformService {
         if (stmt.status === 'MATCHED') continue;
 
         // Bank Statement Credit (Deposit) matches SGT Book Debit; Bank Statement Debit (Withdrawal) matches SGT Book Credit
-        const candidate = bookLines.find((b) => {
+        const candidates = bookLines.filter((b) => {
           const bId = String(b.id);
           if (usedBookLineIds.has(bId)) return false;
           const bDr = Number(b.debit_paise || 0);
@@ -3456,6 +3492,13 @@ export class CorePlatformService {
             (stmt.debitPaise > 0 && stmt.debitPaise === bCr);
           return amountMatches;
         });
+        const sameDate = candidates.filter(b => b.transaction_date === stmt.valueDate);
+        const sameAmountRows = statementLines.filter(s => s.status !== 'MATCHED' && s.valueDate === stmt.valueDate &&
+          s.debitPaise === stmt.debitPaise && s.creditPaise === stmt.creditPaise);
+        const reference = stmt.referenceNo.trim().toLowerCase();
+        const exact = sameDate.filter(b => reference && [b.source_id,b.entry_no].some(v=>String(v).toLowerCase()===reference));
+        const candidate = exact.length === 1 && sameAmountRows.filter(s=>s.referenceNo.trim().toLowerCase()===reference).length === 1
+          ? exact[0] : sameDate.length === 1 && sameAmountRows.length === 1 ? sameDate[0] : undefined;
 
         if (candidate) {
           const bId = String(candidate.id);
@@ -3498,9 +3541,30 @@ export class CorePlatformService {
   /**
    * Farmer Loan Disbursement & Repayment Engine (SRS Sec 5.1, 5.2, AT-02, AT-03).
    */
+  private validateDueDate(value: string, start: string) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(Date.parse(value)) ||
+        new Date(value).toISOString().slice(0,10) !== value || value < start)
+      throw new Error('Due date must be a valid date on or after disbursement.');
+  }
+
+  public async setLoanDueDate(id: string, dueDate: string, actor: UserProfile) {
+    this.requirePermission(actor, PermissionKey.MANAGE_LOANS);
+    return this.execDb.transaction(tx => this.txStorage.run(tx, async ()=>{
+      const loan = await tx.get<{loan_no:string;disbursement_date:string;due_date:string|null}>(
+        'SELECT loan_no,disbursement_date,due_date FROM loans WHERE id = ?' + (tx.dialect==='postgres'?' FOR UPDATE':''), id);
+      if (!loan) throw new Error('Loan not found.');
+      this.validateDueDate(dueDate, loan.disbursement_date);
+      await tx.run('UPDATE loans SET due_date = ? WHERE id = ?',dueDate,id);
+      await this.recordAuditLog({entityType:'FARMER_LOAN',entityId:loan.loan_no,action:'SET_DUE_DATE',
+        beforeData:{dueDate:loan.due_date},afterData:{dueDate},reason:'Updated agreed loan due date',
+        approvedBy:actor.fullName,actor});
+    }));
+  }
+
   public async disburseFarmerLoan(params: {
     farmerId: string;
     disbursementDate: string;
+    dueDate?: string | null;
     principalPaise: number;
     paymentMode: LoanPaymentMode;
     bankAccountId?: string | null;
@@ -3515,11 +3579,14 @@ export class CorePlatformService {
     actor: UserProfile;
   }): Promise<LoanRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_LOANS);
+    if (params.dueDate) this.validateDueDate(params.dueDate,params.disbursementDate);
     const principalPaise = Math.round(Number(params.principalPaise || 0));
-    if (principalPaise <= 0) {
+    if (!Number.isSafeInteger(principalPaise) || principalPaise <= 0) {
       throw new Error('Loan principal must be greater than zero.');
     }
 
+    if (!['CASH','BANK_TRANSFER','UPI'].includes(params.paymentMode ?? 'CASH'))
+      throw new Error('Use cash, bank transfer or UPI. Record cheques in the Cheque Register for clearance.');
     return await this.execDb.transaction(async (tx) =>
       this.txStorage.run(tx, async () => {
       const idemKey =
@@ -3601,15 +3668,16 @@ export class CorePlatformService {
       const nowIso = new Date().toISOString();
       (await this.execDb.run(`
         INSERT INTO loans (
-          id, loan_no, farmer_id, disbursement_date, principal_paise, payment_mode,
+          id, loan_no, farmer_id, disbursement_date, due_date, principal_paise, payment_mode,
           bank_account_id, bank_reference, interest_rate_bps, rate_unit, interest_method,
           day_count_convention, repayment_order, principal_repaid_paise, interest_paid_paise,
           status, notes, journal_entry_id, idempotency_key, created_by, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'ACTIVE', ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'ACTIVE', ?, ?, ?, ?, ?)
       `, loanId,
           issuedNo.formattedNumber,
           String(farmerRow.id),
           params.disbursementDate,
+          params.dueDate || null,
           principalPaise,
           params.paymentMode,
           params.bankAccountId ?? null,
@@ -3688,9 +3756,18 @@ export class CorePlatformService {
       throw new Error('Repayment amount must be greater than zero.');
     }
 
+    if (!['CASH','BANK_TRANSFER','UPI'].includes(params.paymentMode ?? 'CASH'))
+      throw new Error('Use cash, bank transfer or UPI. Record cheques in the Cheque Register for clearance.');
     return await this.execDb.transaction(async (tx) =>
       this.txStorage.run(tx, async () => {
-      const loan = (await this.getLoanById(params.loanId, params.repaymentDate));
+      if (tx.dialect === 'postgres') await tx.get('SELECT id FROM loans WHERE id = ? OR loan_no = ? FOR UPDATE', params.loanId, params.loanId);
+      if (params.idempotencyKey && await tx.get('SELECT id FROM journal_entries WHERE idempotency_key = ?', params.idempotencyKey))
+        throw new Error('Duplicate repayment prevented.');
+      const loan = await this.getLoanById(params.loanId, params.repaymentDate);
+      if (params.repaymentDate < loan.disbursementDate || await tx.get('SELECT id FROM loan_transactions WHERE loan_id = ? AND transaction_date > ?', loan.id, params.repaymentDate))
+        throw new Error('Repayment cannot precede existing loan transactions.');
+      if (!Number.isSafeInteger(amountPaise) || amountPaise > loan.totalOutstandingAsOfTodayPaise)
+        throw new Error('Repayment exceeds outstanding principal and interest. Use farmer settlement to hold surplus.');
       if (loan.status !== 'ACTIVE') {
         throw new Error(`Loan ${loan.loanNo} is ${loan.status} and cannot accept new repayments.`);
       }
@@ -3720,6 +3797,8 @@ export class CorePlatformService {
         interestComponentPaise = Math.max(0, amountPaise - principalComponentPaise);
       }
 
+      if (principalComponentPaise > loan.principalOutstandingPaise || interestComponentPaise > loan.accruedInterestAsOfTodayPaise)
+        throw new Error('Allocation exceeds outstanding principal or interest.');
       const receiptNo = (await this.allocateDocumentNumber({
         docType: DocumentSeriesType.RECEIPT,
         referenceEntityId: `${loan.id}-${Date.now()}`,
@@ -3826,11 +3905,70 @@ export class CorePlatformService {
     );
   }
 
+  public async farmerCashCredits() {
+    const rows = await this.execDb.all<{party_id: string; balance: number}>(`
+      SELECT jl.party_id, SUM(jl.credit_paise - jl.debit_paise) AS balance
+      FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id
+      WHERE jl.account_code = '2001' AND je.source_type IN ('FARMER_DEPOSIT','FARMER_REFUND')
+      GROUP BY jl.party_id`);
+    return Object.fromEntries(rows.map(r => [r.party_id, Number(r.balance)]));
+  }
+
+  public async settleFarmerCash(input: {
+    farmerId: string; amountPaise: number; date: string; refund: boolean;
+    paymentMode: 'CASH' | 'BANK_TRANSFER'; bankAccountId?: string; key: string;
+    actor: UserProfile; notes?: string; referenceNo?: string;
+  }) {
+    this.requirePermission(input.actor, PermissionKey.MANAGE_LOANS);
+    const {farmerId, amountPaise, date, refund, actor} = input;
+    const bank = input.paymentMode === 'BANK_TRANSFER';
+    if (!Number.isSafeInteger(amountPaise) || amountPaise <= 0 || !input.key ||
+        !['CASH','BANK_TRANSFER'].includes(input.paymentMode) || !/^\d{4}-\d{2}-\d{2}$/.test(date)
+        || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10) !== date)
+      throw new Error('Invalid settlement details.');
+    return this.execDb.transaction(tx => this.txStorage.run(tx, async () => {
+      const lock = tx.dialect === 'postgres' ? ' FOR UPDATE' : '';
+      if (!await tx.get("SELECT id FROM parties WHERE id = ? AND party_type = 'FARMER'" + lock, farmerId))
+        throw new Error('Select a registered farmer.');
+      if (bank && (!input.bankAccountId || !await tx.get('SELECT id FROM bank_accounts WHERE id = ?', input.bankAccountId)))
+        throw new Error('Select a valid bank account.');
+      const key = 'FSET-' + input.key;
+      if (await tx.get('SELECT id FROM journal_entries WHERE idempotency_key = ? OR idempotency_key = ?', key, key+'-0'))
+        throw new Error('This settlement was already recorded.');
+      if (lock) await tx.all('SELECT id FROM loans WHERE farmer_id = ? ORDER BY id FOR UPDATE', farmerId);
+      const loans = (await this.listLoans(farmerId, date)).filter(l => l.disbursementDate <= date);
+      const plan = allocateLoans(loans, refund ? 0 : amountPaise);
+      for (const [index, part] of plan.allocations.entries()) {
+        await this.recordLoanRepayment({ loanId: part.loan.id, repaymentDate: date, amountPaise: part.amount,
+          paymentMode: input.paymentMode, bankAccountId: bank ? input.bankAccountId : null,
+          referenceNo: input.referenceNo, notes: input.notes, idempotencyKey: key+'-'+index, actor });
+      }
+      const surplus = amountPaise - plan.recovered;
+      if (surplus > 0) {
+        if (refund && (surplus > ((await this.farmerCashCredits())[farmerId] || 0) ||
+          await tx.get(`SELECT jl.id FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id
+            WHERE jl.party_id = ? AND je.source_type IN ('FARMER_DEPOSIT','FARMER_REFUND') AND je.transaction_date > ?`, farmerId, date)))
+          throw new Error('Refund exceeds available cash credit or precedes a later transaction.');
+        const note = refund ? 'Farmer cash credit returned' : 'Surplus held for farmer';
+        await this.postJournalEntry({transactionDate: date, sourceType: refund ? 'FARMER_REFUND' : 'FARMER_DEPOSIT',
+          sourceId: key, idempotencyKey: key, actor, narration: note + ' · ' + farmerId,
+          lines: [
+            {accountCode: bank ? '1002' : '1001', bankAccountId: bank ? input.bankAccountId : null,
+              debitPaise: refund ? 0 : surplus, creditPaise: refund ? surplus : 0,
+              cashDirection: refund ? (bank ? 'BANK_OUT' : 'CASH_OUT') : (bank ? 'BANK_IN' : 'CASH_IN'), lineNote: note},
+            {accountCode: '2001', partyId: farmerId, debitPaise: refund ? surplus : 0, creditPaise: refund ? 0 : surplus,
+              cashDirection: 'NON_CASH', lineNote: note + ' · ' + (input.notes || input.referenceNo || input.paymentMode)}
+          ]});
+      }
+      return {recoveredPaise: plan.recovered, heldPaise: refund ? 0 : surplus, refundedPaise: refund ? surplus : 0};
+    }));
+  }
+
   public async listLoans(farmerId?: string, asOfDate = getTodayIST()): Promise<LoanRecord[]> {
-    let sql = `SELECT id FROM loans`;
-    const params: unknown[] = [];
+    let sql = `SELECT id FROM loans WHERE disbursement_date <= ?`;
+    const params: unknown[] = [asOfDate];
     if (farmerId) {
-      sql += ` WHERE farmer_id = ?`;
+      sql += ` AND farmer_id = ?`;
       params.push(farmerId);
     }
     sql += ` ORDER BY disbursement_date DESC, created_at DESC`;
@@ -3852,11 +3990,11 @@ export class CorePlatformService {
 
     const settings = (await this.getCompanySettings());
     const repaymentRows = (await this.execDb.all(`
-      SELECT transaction_date, total_amount_paise
+      SELECT transaction_date, total_amount_paise, principal_component_paise, interest_component_paise
       FROM loan_transactions
       WHERE loan_id = ? AND txn_type IN ('REPAYMENT', 'PATTI_RECOVERY')
       ORDER BY transaction_date ASC, created_at ASC
-    `, r.id)) as Array<{ transaction_date: string; total_amount_paise: number }>;
+    `, r.id)) as Array<{ transaction_date: string; total_amount_paise: number; principal_component_paise: number; interest_component_paise: number }>;
 
     const disbursementDate = String(r.disbursement_date);
     const calcEndDate = asOfDate >= disbursementDate ? asOfDate : disbursementDate;
@@ -3874,11 +4012,14 @@ export class CorePlatformService {
       repayments: repaymentRows.map((rep) => ({
         date: String(rep.transaction_date),
         amountPaise: Number(rep.total_amount_paise),
+        principalComponentPaise: Number(rep.principal_component_paise),
+        interestComponentPaise: Number(rep.interest_component_paise),
       })),
     });
 
     const principalPaise = Number(r.principal_paise);
-    const principalRepaidPaise = Number(r.principal_repaid_paise);
+    const applied = repaymentRows.filter(row => row.transaction_date <= asOfDate);
+    const principalRepaidPaise = applied.reduce((sum,row) => sum + Number(row.principal_component_paise), 0);
     const principalOutstandingPaise = Math.max(0, principalPaise - principalRepaidPaise);
 
     return {
@@ -3889,6 +4030,7 @@ export class CorePlatformService {
       farmerName: String(r.farmer_name),
       farmerVillage: String(r.farmer_village || ''),
       disbursementDate,
+      dueDate: r.due_date ? String(r.due_date) : null,
       principalPaise,
       paymentMode: r.payment_mode as LoanPaymentMode,
       bankAccountId: r.bank_account_id ? String(r.bank_account_id) : null,
@@ -3899,12 +4041,12 @@ export class CorePlatformService {
       dayCountConvention: r.day_count_convention as DayCountConvention,
       repaymentOrder: r.repayment_order as RepaymentAllocationOrder,
       principalRepaidPaise,
-      interestPaidPaise: Number(r.interest_paid_paise),
+      interestPaidPaise: applied.reduce((sum,row) => sum + Number(row.interest_component_paise), 0),
       principalOutstandingPaise,
       accruedInterestAsOfTodayPaise: calcResult.closingInterestOutstandingPaise,
       totalOutstandingAsOfTodayPaise:
         principalOutstandingPaise + calcResult.closingInterestOutstandingPaise,
-      status: (r.status as 'ACTIVE' | 'CLOSED' | 'REVERSED') || 'ACTIVE',
+      status: r.status === 'REVERSED' ? 'REVERSED' : principalOutstandingPaise + calcResult.closingInterestOutstandingPaise > 0 ? 'ACTIVE' : 'CLOSED',
       notes: String(r.notes || ''),
       journalEntryId: String(r.journal_entry_id),
       createdBy: String(r.created_by),
@@ -4178,78 +4320,22 @@ export class CorePlatformService {
         grossCropAmountPaise - totalOperationalDeductionsPaise
       );
 
-      // Loan Recovery & Shortfall Carry-Forward (AT-08)
-      let activeLoan: LoanRecord | null = null;
-      if (params.linkedLoanId) {
-        activeLoan = (await this.getLoanById(params.linkedLoanId, pattiDate));
-      } else if (params.recoverLoanInPatti || (params.loanRecoveryOverridePaise ?? 0) > 0) {
-        const farmerLoans = (await this.listLoans(params.farmerId, pattiDate)).filter(
-          (l) => l.status === 'ACTIVE' && l.totalOutstandingAsOfTodayPaise > 0
-        );
-        if (farmerLoans.length > 0) {
-          // Pick oldest active loan first
-          activeLoan = farmerLoans[farmerLoans.length - 1];
-        }
-      }
-
-      let loanDueBeforePattiPaise = 0;
-      let loanPrincipalRecoveredPaise = 0;
-      let loanInterestRecoveredPaise = 0;
-      let totalLoanRecoveredPaise = 0;
-      let carryForwardLoanBalancePaise = 0;
-
-      if (activeLoan && activeLoan.status === 'ACTIVE') {
-        loanDueBeforePattiPaise =
-          activeLoan.principalOutstandingPaise + activeLoan.accruedInterestAsOfTodayPaise;
-
-        const shouldRecover =
-          params.recoverLoanInPatti !== false &&
-          (Boolean(params.linkedLoanId) ||
-            Boolean(params.recoverLoanInPatti) ||
-            params.loanRecoveryOverridePaise !== undefined);
-
-        if (shouldRecover && loanDueBeforePattiPaise > 0) {
-          const requestedRecoveryPaise =
-            params.loanRecoveryOverridePaise !== undefined
-              ? Math.max(0, Math.round(Number(params.loanRecoveryOverridePaise)))
-              : loanDueBeforePattiPaise;
-
-          // AT-08: Cap loan recovery at netProceedsBeforeLoanPaise so Farmer Patti never goes negative;
-          // any excess loan balance is carried forward cleanly.
-          const actualRecoverablePaise = Math.min(
-            requestedRecoveryPaise,
-            netProceedsBeforeLoanPaise,
-            loanDueBeforePattiPaise
-          );
-
-          if (activeLoan.repaymentOrder === RepaymentAllocationOrder.INTEREST_FIRST) {
-            loanInterestRecoveredPaise = Math.min(
-              actualRecoverablePaise,
-              activeLoan.accruedInterestAsOfTodayPaise
-            );
-            loanPrincipalRecoveredPaise = Math.min(
-              actualRecoverablePaise - loanInterestRecoveredPaise,
-              activeLoan.principalOutstandingPaise
-            );
-          } else {
-            // Default PRINCIPAL_FIRST per DR-01
-            loanPrincipalRecoveredPaise = Math.min(
-              actualRecoverablePaise,
-              activeLoan.principalOutstandingPaise
-            );
-            loanInterestRecoveredPaise = Math.min(
-              actualRecoverablePaise - loanPrincipalRecoveredPaise,
-              activeLoan.accruedInterestAsOfTodayPaise
-            );
-          }
-
-          totalLoanRecoveredPaise = loanPrincipalRecoveredPaise + loanInterestRecoveredPaise;
-        }
-
-        carryForwardLoanBalancePaise = Math.max(
-          0,
-          loanDueBeforePattiPaise - totalLoanRecoveredPaise
-        );
+      if (tx.dialect === 'postgres') await tx.all('SELECT id FROM loans WHERE farmer_id = ? ORDER BY id FOR UPDATE', params.farmerId);
+      const eligible = (await this.listLoans(params.farmerId, pattiDate))
+        .filter(l => l.disbursementDate <= pattiDate && l.status === 'ACTIVE');
+      if (params.linkedLoanId && !eligible.some(l => l.id === params.linkedLoanId))
+        throw new Error('Selected loan is not active for this farmer on the Patti date.');
+      const recover = params.recoverLoanInPatti ?? Boolean(params.linkedLoanId || params.loanRecoveryOverridePaise);
+      const plan = allocateLoans(eligible, recover ? Math.min(netProceedsBeforeLoanPaise,
+        params.loanRecoveryOverridePaise ?? netProceedsBeforeLoanPaise) : 0);
+      const { due: loanDueBeforePattiPaise, principal: loanPrincipalRecoveredPaise,
+        interest: loanInterestRecoveredPaise, recovered: totalLoanRecoveredPaise,
+        remaining: carryForwardLoanBalancePaise } = plan;
+      const activeLoan = plan.allocations.length === 1 ? plan.allocations[0].loan : null;
+      const loanNumbers = plan.allocations.map(a => a.loan.loanNo).join(', ');
+      for (const {loan} of plan.allocations) {
+        if (await tx.get('SELECT id FROM loan_transactions WHERE loan_id = ? AND transaction_date > ?', loan.id, pattiDate))
+          throw new Error('Patti recovery cannot precede a later repayment.');
       }
 
       const netPayablePaise = Math.max(
@@ -4339,7 +4425,7 @@ export class CorePlatformService {
           debitPaise: 0,
           creditPaise: loanPrincipalRecoveredPaise,
           cashDirection: 'NON_CASH',
-          lineNote: `Loan Principal recovered via Patti ${pattiDoc.formattedNumber} (${activeLoan?.loanNo})`,
+          lineNote: `Loan Principal recovered via Patti ${pattiDoc.formattedNumber} (${loanNumbers})`,
         });
       }
 
@@ -4351,7 +4437,7 @@ export class CorePlatformService {
           debitPaise: 0,
           creditPaise: loanInterestRecoveredPaise,
           cashDirection: 'NON_CASH',
-          lineNote: `Loan Interest recovered via Patti ${pattiDoc.formattedNumber} (${activeLoan?.loanNo})`,
+          lineNote: `Loan Interest recovered via Patti ${pattiDoc.formattedNumber} (${loanNumbers})`,
         });
       }
 
@@ -4396,7 +4482,9 @@ export class CorePlatformService {
       const nowIso = new Date().toISOString();
 
       // Update active loan & record PATTI_RECOVERY transaction if loan recovery occurred
-      if (activeLoan && totalLoanRecoveredPaise > 0) {
+      for (const {loan: activeLoan, amount: totalLoanRecoveredPaise, principal: loanPrincipalRecoveredPaise,
+        interest: loanInterestRecoveredPaise} of plan.allocations) {
+        const carryForwardLoanBalancePaise = activeLoan.totalOutstandingAsOfTodayPaise - totalLoanRecoveredPaise;
         const newPrincipalRepaid =
           activeLoan.principalRepaidPaise + loanPrincipalRecoveredPaise;
         const newInterestPaid = activeLoan.interestPaidPaise + loanInterestRecoveredPaise;
@@ -4461,7 +4549,7 @@ export class CorePlatformService {
           otherDeductionsLabel,
           totalOperationalDeductionsPaise,
           activeLoan ? activeLoan.id : null,
-          activeLoan ? activeLoan.loanNo : null,
+          loanNumbers || null,
           loanDueBeforePattiPaise,
           loanPrincipalRecoveredPaise,
           loanInterestRecoveredPaise,
@@ -4705,8 +4793,12 @@ export class CorePlatformService {
         throw new Error(`Farmer not found: ${params.farmerId}`);
       }
 
+      if (tx.dialect === 'postgres') await tx.all('SELECT id FROM farmer_pattis WHERE farmer_id = ? ORDER BY id FOR UPDATE', params.farmerId);
+      if (await tx.get('SELECT id FROM journal_entries WHERE idempotency_key = ?', 'JE-FSR-'+idempotencyKey))
+        throw new Error('Duplicate settlement prevented.');
       const pattis = await Promise.all(uniquePattiIds.map(async (pid) => await this.getFarmerPattiById(pid)));
       for (const fp of pattis) {
+        if (fp.pattiDate > settlementDate) throw new Error('Settlement cannot precede the Patti date.');
         if (fp.farmerId !== params.farmerId) {
           throw new Error(
             `Farmer Patti ${fp.pattiNo} does not belong to selected farmer ${String(farmerRow.name)}.`
@@ -7114,6 +7206,8 @@ export class CorePlatformService {
       );
     }
 
+    if (!['CASH','BANK_TRANSFER','UPI'].includes(params.paymentMode ?? 'CASH'))
+      throw new Error('Use cash, bank transfer or UPI. Record cheques in the Cheque Register for clearance.');
     return await this.execDb.transaction(async (tx) =>
       this.txStorage.run(tx, async () => {
       const receiptDate = (params.receiptDate || getTodayIST()).trim();
@@ -7143,6 +7237,9 @@ export class CorePlatformService {
       }
 
       const targetBillType: CollectionTargetBillType = params.targetBillType || 'ON_ACCOUNT';
+      if (!['ON_ACCOUNT','CASH_CREDIT_BILL','KHARIDI_PATTI','DALALI_KHARIDI_PATTI'].includes(targetBillType)
+          || (targetBillType === 'ON_ACCOUNT') === Boolean(params.targetBillId))
+        throw new Error('Choose a valid bill or an on-account receipt.');
       let targetBillId: string | null = params.targetBillId ? String(params.targetBillId) : null;
       let targetBillNo: string | null = null;
       let billBalanceBeforePaise = 0;
@@ -7153,6 +7250,7 @@ export class CorePlatformService {
         if (bill.status === 'REVERSED') {
           throw new Error(`Cannot collect against reversed Cash/Credit Bill ${bill.billNo}.`);
         }
+        if (bill.buyerId !== params.buyerId) throw new Error('Target document belongs to a different buyer.');
         targetBillId = bill.id;
         targetBillNo = bill.billNo;
         billBalanceBeforePaise = bill.balanceReceivablePaise;
@@ -7168,6 +7266,7 @@ export class CorePlatformService {
              WHERE id = ?`, totalSettledPaise, billBalanceAfterPaise, bill.id));
       } else if (targetBillType === 'KHARIDI_PATTI' && targetBillId) {
         const kp = (await this.getKharidiPattiById(targetBillId));
+        if (kp.buyerId !== params.buyerId) throw new Error('Target document belongs to a different buyer.');
         targetBillId = kp.id;
         targetBillNo = kp.invoiceNo;
         billBalanceBeforePaise = kp.balanceReceivablePaise;
@@ -7183,6 +7282,7 @@ export class CorePlatformService {
              WHERE id = ?`, totalSettledPaise, billBalanceAfterPaise, kp.id));
       } else if (targetBillType === 'DALALI_KHARIDI_PATTI' && targetBillId) {
         const dkp = (await this.getDalaliKharidiPattiById(targetBillId));
+        if (dkp.buyerId !== params.buyerId) throw new Error('Target document belongs to a different buyer.');
         targetBillId = dkp.id;
         targetBillNo = dkp.pattiNo;
         billBalanceBeforePaise = dkp.balanceReceivablePaise;
@@ -7373,6 +7473,8 @@ export class CorePlatformService {
   }): Promise<ExpenseCommitmentRecord> {
     this.requirePermission(params.actor, PermissionKey.MANAGE_CASH_BANK);
 
+    if (!['CASH','BANK_TRANSFER','UPI'].includes(params.paymentMode ?? 'CASH'))
+      throw new Error('Use cash, bank transfer or UPI. Record cheques in the Cheque Register for clearance.');
     return await this.execDb.transaction(async (tx) =>
       this.txStorage.run(tx, async () => {
       const voucherDate = (params.voucherDate || getTodayIST()).trim();
@@ -8243,157 +8345,33 @@ export class CorePlatformService {
     };
   }
 
-  private backupHmacSecret: string | null = null;
-
-  private getBackupHmacSecret(): string {
-    if (process.env.SGT_BACKUP_SECRET) {
-      return process.env.SGT_BACKUP_SECRET;
-    }
-    if (!this.backupHmacSecret) {
-      this.backupHmacSecret = crypto.randomBytes(32).toString('hex');
-    }
-    return this.backupHmacSecret;
-  }
-
-  private computeBackupChecksum(serializedPayload: string): string {
-    return crypto
-      .createHmac('sha256', this.getBackupHmacSecret())
-      .update(serializedPayload)
-      .digest('hex');
-  }
-
-  /**
-   * Generate a Checksummed Database Backup Snapshot & Verify Restore Integrity (SRS Sec 18.3, AT-18).
-   */
   public async createSystemBackupSnapshot(actor: UserProfile): Promise<SystemBackupSnapshot> {
     this.requirePermission(actor, PermissionKey.EXPORT_SENSITIVE_DATA);
-
-    const tablesToExport = [
-      'company_settings',
-      'number_series',
-      'parties',
-      'commodities',
-      'accounts',
-      'journal_entries',
-      'journal_lines',
-      'bank_accounts',
-      'cheques',
-      'loans',
-      'loan_transactions',
-      'farmer_pattis',
-      'kharidi_pattis',
-      'dalali_vikri_pattis',
-      'dalali_kharidi_pattis',
-      'cash_credit_bills',
-      'collections_receipts',
-      'expenses_commitments',
-      'day_closes',
-      'sms_logs',
-      'audit_logs',
-    ];
-
-    const payload: Record<string, unknown[]> = {};
-    const tableCounts: Record<string, number> = {};
-
-    for (const table of tablesToExport) {
-      const rows = (await this.execDb.all(`SELECT * FROM ${table}`)) as Record<string, unknown>[];
-      if (table === 'parties') {
-        payload[table] = rows.map((p) => ({
-          ...p,
-          bank_account_no_raw: maskSensitiveValue(String(p.bank_account_no_raw || ''), 4),
-          id_proof_no_raw: maskSensitiveValue(String(p.id_proof_no_raw || ''), 4),
-          signature_data_url: p.signature_data_url ? '[PROTECTED_SIGNATURE_DATA]' : null,
-        }));
-      } else {
-        payload[table] = rows;
+    return this.execDb.transaction(tx => this.txStorage.run(tx,async()=>{
+      if (tx.dialect==='postgres') await tx.exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+      const rows: Record<string,Record<string,unknown>[]> = {};
+      const tableCounts: Record<string,number> = {};
+      for (const table of backupTables) {
+        rows[table] = await tx.all(`SELECT * FROM ${table}`);
+        tableCounts[table] = rows[table].length;
       }
-      tableCounts[table] = rows.length;
-    }
-
-    const khata = (await this.getCompanyKhataBook({ actor }));
-    const serializedPayload = JSON.stringify(payload);
-    const checksumSha256 = this.computeBackupChecksum(serializedPayload);
-
-    (await this.recordAuditLog({
-      entityType: 'SYSTEM_BACKUP',
-      entityId: `BKP-${Date.now()}`,
-      action: 'CREATE_BACKUP_SNAPSHOT',
-      afterData: {
-        checksumSha256,
-        tableCounts,
-        trialBalanceVerified:
-          khata.summary.totalAccountingDebitPaise === khata.summary.totalAccountingCreditPaise,
-      },
-      reason: 'Exported full SGT database backup snapshot',
-      approvedBy: actor.fullName,
-      actor,
+      const debit = rows.journal_lines.reduce((sum,l)=>sum+Number(l.debit_paise),0);
+      const credit = rows.journal_lines.reduce((sum,l)=>sum+Number(l.credit_paise),0);
+      const sealed = encryptRows(rows);
+      await this.recordAuditLog({ entityType:'SYSTEM_BACKUP', entityId:'BKP-'+Date.now(),
+        action:'CREATE_BACKUP_SNAPSHOT', afterData:{tableCounts, checksumSha256:sealed.checksumSha256},
+        reason:'Encrypted backup excluding login sessions', approvedBy:actor.fullName, actor });
+      return {formatVersion:'SGT-BACKUP-V2', createdAt:new Date().toISOString(), createdBy:actor.fullName,
+        ...sealed, tableCounts, trialBalanceVerified:debit===credit,
+        totalAccountingDebitPaise:debit,totalAccountingCreditPaise:credit};
     }));
-
-    return {
-      formatVersion: 'SGT-BACKUP-V1',
-      createdAt: new Date().toISOString(),
-      createdBy: actor.fullName,
-      checksumSha256,
-      tableCounts,
-      trialBalanceVerified:
-        khata.summary.totalAccountingDebitPaise === khata.summary.totalAccountingCreditPaise,
-      totalAccountingDebitPaise: khata.summary.totalAccountingDebitPaise,
-      totalAccountingCreditPaise: khata.summary.totalAccountingCreditPaise,
-      payload,
-    };
   }
 
-  public verifyBackupSnapshotIntegrity(params: {
-    snapshot: SystemBackupSnapshot;
-    actor: UserProfile;
-  }): {
-    valid: boolean;
-    checksumMatches: boolean;
-    trialBalanceVerified: boolean;
-    verifiedTableCount: number;
-    totalRecordsVerified: number;
-  } {
-    this.requirePermission(params.actor, PermissionKey.EXPORT_SENSITIVE_DATA);
-    const snap = params.snapshot;
-    if (!snap || !snap.payload || typeof snap.payload !== 'object') {
-      throw new Error('Invalid backup snapshot structure.');
-    }
-
-    const payloadStr = JSON.stringify(snap.payload);
-    const expectedHmac = this.computeBackupChecksum(payloadStr);
-    const isChecksumValidHex =
-      typeof snap.checksumSha256 === 'string' &&
-      /^[0-9a-f]{64}$/i.test(snap.checksumSha256);
-    const checksumMatches =
-      isChecksumValidHex &&
-      crypto.timingSafeEqual(
-        Buffer.from(expectedHmac, 'hex'),
-        Buffer.from(snap.checksumSha256, 'hex')
-      );
-
-    const jeLines = (snap.payload.journal_lines || []) as Array<Record<string, unknown>>;
-    let dr = 0;
-    let cr = 0;
-    for (const l of jeLines) {
-      dr += Number(l.debit_paise || 0);
-      cr += Number(l.credit_paise || 0);
-    }
-    const trialBalanceVerified = dr === cr;
-
-    const tableKeys = Object.keys(snap.payload);
-    const totalRecordsVerified = tableKeys.reduce(
-      (sum, k) => sum + (Array.isArray(snap.payload[k]) ? snap.payload[k].length : 0),
-      0
-    );
-
-    return {
-      valid: checksumMatches && trialBalanceVerified,
-      checksumMatches,
-      trialBalanceVerified,
-      verifiedTableCount: tableKeys.length,
-      totalRecordsVerified,
-    };
+  public verifyBackupSnapshotIntegrity(params: {snapshot:SystemBackupSnapshot;actor:UserProfile}) {
+    this.requirePermission(params.actor,PermissionKey.EXPORT_SENSITIVE_DATA);
+    const decoded = readBackup(params.snapshot);
+    return {valid:decoded?.balanced ?? false, checksumMatches:!!decoded,
+      trialBalanceVerified:decoded?.balanced ?? false, verifiedTableCount:decoded ? backupTables.length : 0,
+      totalRecordsVerified:decoded ? Object.values(decoded.rows).reduce((n,rows)=>n+rows.length,0) : 0};
   }
 }
-
-

@@ -20,8 +20,8 @@ interface LoginPageProps {
 }
 
 export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
-  const [username, setUsername] = useState('rohit');
-  const [password, setPassword] = useState('Password@123');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -142,7 +142,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
       setChangeSuccess(true);
       setTimeout(() => {
         setShowChangeModal(false);
-        onLoginSuccess(tempUser, tempToken);
+        setPassword(''); setChangeSuccess(false); setTempToken('');
       }, 1500);
     } catch (err) {
       setChangeError(err instanceof Error ? err.message : 'Failed to update password.');
@@ -193,17 +193,6 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
             </p>
           </div>
 
-          {/* Quick preset badge info */}
-          <div className="mb-6 p-3 rounded-2xl bg-blue-50/70 border border-blue-100 flex items-center justify-between text-xs text-blue-900">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
-              <span>Admin credentials pre-filled</span>
-            </div>
-            <span className="font-mono font-medium text-[11px] bg-white/80 px-2 py-0.5 rounded-full border border-blue-200">
-              rohit
-            </span>
-          </div>
-
           {/* Error notice */}
           {error && (
             <div className="mb-6 p-3.5 rounded-2xl bg-red-50/90 border border-red-200/80 text-xs text-red-700 flex items-start gap-2.5 animate-in fade-in slide-in-from-top-1">
@@ -226,7 +215,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                   type="text"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="e.g. rohit"
+                  placeholder="Username"
                   autoComplete="username"
                   className="w-full pl-10 pr-4 py-3 rounded-xl bg-slate-50/70 border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-4 focus:ring-blue-500/15 focus:border-blue-600 transition-all font-medium"
                 />
@@ -333,7 +322,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
               <div className="p-6 text-center space-y-2">
                 <CheckCircle2 className="w-12 h-12 text-emerald-500 mx-auto animate-bounce" />
                 <h4 className="font-bold text-slate-900 text-base">Password Updated!</h4>
-                <p className="text-xs text-slate-500">Redirecting to workspace...</p>
+                <p className="text-xs text-slate-500">Please sign in again with your new password.</p>
               </div>
             ) : (
               <form onSubmit={handleSubmitPasswordChange} className="space-y-4">
@@ -396,7 +385,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({ onLoginSuccess }) => {
                     disabled={changeLoading}
                     className="px-5 py-2.5 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 active:scale-95 transition-all shadow-md shadow-blue-500/20 cursor-pointer disabled:opacity-50"
                   >
-                    {changeLoading ? 'Saving...' : 'Update & Continue'}
+                    {changeLoading ? 'Saving...' : 'Update & Sign In Again'}
                   </button>
                 </div>
               </form>
