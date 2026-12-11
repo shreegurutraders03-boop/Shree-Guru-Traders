@@ -2,7 +2,29 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import request from 'supertest';
 import { createDatabase } from '../src/server/db';
 import { createApiApp } from '../src/server/app';
+import { CorePlatformService } from '../src/server/services/coreService';
 import { calculateStatutoryCharge, formatTime12Hour, isSameDayInIST } from '../src/shared/math';
+
+it('loads the PostgreSQL workspace audit feed without SQLite rowid', async () => {
+  const db = await createDatabase(':memory:');
+  try {
+    const service = new CorePlatformService({
+      dialect: 'postgres',
+      get: db.get.bind(db),
+      run: db.run.bind(db),
+      transaction: db.transaction.bind(db),
+      exec: db.exec.bind(db),
+      all: (sql, ...params) => {
+        expect(sql).not.toMatch(/\browid\b/i);
+        expect(sql).toContain('ORDER BY created_at DESC, id DESC');
+        return db.all(sql, ...params);
+      },
+    });
+    await service.getAuditLogs({ limit: 10 });
+  } finally {
+    await db.close();
+  }
+});
 
 describe('Client Bug & Change Request List Verifications', () => {
   let app: ReturnType<typeof createApiApp>;

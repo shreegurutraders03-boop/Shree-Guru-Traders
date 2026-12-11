@@ -196,7 +196,9 @@ export class CorePlatformService {
       const term = `%${filters.search}%`;
       params.push(term, term, term, term);
     }
-    sql += ` ORDER BY created_at DESC, rowid DESC LIMIT ?`;
+    // Keep SQLite insertion order for ties. PostgreSQL has no implicit rowid.
+    const tieBreaker = this.execDb.dialect === 'postgres' ? 'id' : 'rowid';
+    sql += ` ORDER BY created_at DESC, ${tieBreaker} DESC LIMIT ?`;
     params.push(filters?.limit ?? 100);
 
     const isPrivileged =
