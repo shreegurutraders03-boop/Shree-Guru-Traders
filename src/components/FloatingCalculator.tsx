@@ -234,7 +234,7 @@ export const FloatingCalculator: React.FC<FloatingCalculatorProps> = ({
   };
 
   return (
-    <div className="fixed inset-y-4 right-4 z-50 w-full max-w-xl glass-panel rounded-3xl flex flex-col overflow-hidden transition-all duration-200">
+    <div className="fixed inset-y-2 right-2 sm:inset-y-4 sm:right-4 z-[60] w-[calc(100%-1rem)] max-w-xl bg-white border border-slate-200 shadow-2xl rounded-3xl flex flex-col overflow-hidden transition-all duration-200">
       {/* Header */}
       <div className="px-6 py-4 border-b border-slate-200/70 bg-white/60 flex items-center justify-between gap-4">
         <div className="flex items-center gap-3">
@@ -315,7 +315,7 @@ export const FloatingCalculator: React.FC<FloatingCalculatorProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-end gap-2">
                 <div>
                   <label className="block text-xs font-medium text-slate-600 mb-1">
                     {t(lang, 'rateLabel')}

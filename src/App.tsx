@@ -451,9 +451,10 @@ export default function App() {
   };
 
   const handleSeedStandardCommodities = async () => {
-    await apiFetch('/api/stock/commodities/seed-standard', {
+    const data = await apiFetch('/api/stock/commodities/seed-standard', {
       method: 'POST',
     });
+    setStockStatuses(data.stockStatuses);
     await loadBootstrap();
   };
 
@@ -890,7 +891,7 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col text-slate-900">
       {/* Top Bar */}
-      <header className="sticky top-0 z-50 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-6 py-3.5 flex items-center justify-between gap-6 shadow-xs no-print">
+      <header className="sticky top-0 z-50 bg-white/95 backdrop-blur-md border-b border-slate-200/80 px-3 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 shadow-xs no-print">
         <a
           href="#top"
           onClick={(e) => {
@@ -903,8 +904,8 @@ export default function App() {
         </a>
 
         <nav
-          className="flex items-center gap-5 text-xs font-medium text-slate-600 overflow-x-auto no-scrollbar py-1"
-          style={{ scrollbarWidth: 'none', msOverflowStyle: 'none' }}
+          className="order-last w-full flex items-center gap-x-4 gap-y-1 md:flex-wrap md:justify-center text-xs font-medium text-slate-600 overflow-x-auto py-1"
+          aria-label="Main navigation"
         >
           <button
             type="button"
@@ -1029,14 +1030,14 @@ export default function App() {
           </button>
         </nav>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
           <button
             type="button"
             onClick={() => setIsCalculatorOpen(!isCalculatorOpen)}
             className="px-3.5 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-xl hover:bg-blue-500 transition-all shadow-xs inline-flex items-center gap-2 whitespace-nowrap shrink-0"
           >
             <Calculator className="w-4 h-4" />
-            {t(lang, 'openCalculator')}
+            <span className="max-sm:sr-only">{t(lang, 'openCalculator')}</span>
           </button>
 
           <button
@@ -1062,7 +1063,7 @@ export default function App() {
       </header>
 
       {/* Secondary Workspace Toolbar */}
-      <div className="max-w-7xl w-full mx-auto px-6 py-3 flex flex-wrap items-center justify-between gap-4 border-b border-slate-200/80 bg-white/60 backdrop-blur-xs no-print">
+      <div className="max-w-7xl w-full mx-auto px-3 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4 border-b border-slate-200/80 bg-white/60 backdrop-blur-xs no-print">
         <div className="flex items-center gap-3 text-xs text-slate-600">
           <span className="font-semibold text-slate-800">{t(lang, 'brandTagline')}</span>
           <span aria-hidden="true" className="text-slate-300">·</span>
@@ -1112,7 +1113,7 @@ export default function App() {
       </div>
 
       {/* Main Content Container */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-6 py-6">
+      <main className="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 py-6">
         {loading ? (
           <div className="glass-panel rounded-3xl p-12 text-center space-y-3">
             <div className="text-base font-semibold text-slate-800">
@@ -1365,7 +1366,7 @@ export default function App() {
       )}
 
       {/* Quiet Footer */}
-      <footer className="max-w-7xl w-full mx-auto px-6 py-6 text-xs text-slate-400 flex items-center justify-between border-t border-slate-200/60 no-print">
+      <footer className="max-w-7xl w-full mx-auto px-3 sm:px-6 py-6 text-xs text-slate-400 flex flex-wrap gap-2 items-center justify-between border-t border-slate-200/60 no-print">
         <span>Shree Guru Traders (SGT) · Integrated Business & Accounting Software</span>
         <span>India Standard Time (Asia/Kolkata) · Decimal-Safe Paise & Gram Engine</span>
       </footer>

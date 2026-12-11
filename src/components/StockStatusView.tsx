@@ -165,6 +165,20 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
   const [auditModalMode, setAuditModalMode] = useState<'NONE' | 'AUDIT_PRINT' | 'SALES_AUDIT'>(
     'NONE'
   );
+  const [loadingCrops, setLoadingCrops] = useState(false);
+  const loadStandardCrops = async () => {
+    if (!onSeedStandardCommodities || loadingCrops) return;
+    setLoadingCrops(true);
+    setFeedback(null);
+    try {
+      await onSeedStandardCommodities();
+      setFeedback({ type: 'success', message: 'Standard crops loaded.' });
+    } catch (err) {
+      setFeedback({ type: 'error', message: err instanceof Error ? err.message : 'Failed to load standard crops' });
+    } finally {
+      setLoadingCrops(false);
+    }
+  };
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -937,9 +951,9 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
       {activeSubTab === 'STOCK_STATUS' && (
         <div className="space-y-8">
       {/* Section 1: Minimalist Glassmorphic Header & Primary Actions */}
-      <div className="glass-panel rounded-3xl p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div className="glass-panel rounded-3xl p-4 sm:p-6 flex flex-col gap-4">
         <div className="space-y-1">
-          <div className="flex items-center gap-2 text-xs text-slate-500">
+          <div className="flex flex-wrap items-center gap-x-2 text-xs text-slate-500">
             <span>Separate Bags & Weight Accounting</span>
             <span aria-hidden="true">·</span>
             <span>Owned vs Dalali Agency Isolation</span>
@@ -948,7 +962,7 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
           <p className="text-sm text-slate-600 max-w-3xl">{t(lang, 'stockStatusSubtitle')}</p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0 print:hidden">
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-slate-200 pt-4 print:hidden [&>button]:max-w-full [&>button]:whitespace-normal [&>button]:break-words">
           {onRefresh && (
             <button
               type="button"
@@ -988,18 +1002,12 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
           {stockStatuses.length === 0 && onSeedStandardCommodities && canManageSettings && (
             <button
               type="button"
-              onClick={async () => {
-                await onSeedStandardCommodities();
-                setFeedback({
-                  type: 'success',
-                  message:
-                    'Loaded 11 SRS Section 6.1 standard agricultural commodities with ₹0/0Q balances.',
-                });
-              }}
+              onClick={loadStandardCrops}
+              disabled={loadingCrops}
               className="px-4 py-2.5 rounded-xl bg-emerald-600/10 border border-emerald-300/80 text-xs font-semibold text-emerald-800 hover:bg-emerald-600/15 transition-all inline-flex items-center gap-1.5 whitespace-nowrap"
             >
               <Package className="w-3.5 h-3.5 text-emerald-700" />
-              Load 11 SRS Standard Crops (0 Stock)
+              {loadingCrops ? 'Loading crops…' : 'Load 11 SRS Standard Crops (0 Stock)'}
             </button>
           )}
 
@@ -1668,7 +1676,7 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
             </select>
 
             {/* Storage / Godown Filter */}
-            <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
               {(
                 [
                   { id: 'ALL' as GodownStorageFilter, label: 'STORAGE: ALL' },
@@ -1693,10 +1701,10 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
           </div>
         </div>
 
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-3">
             {/* Interactive Segmented Filter */}
-            <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
               <button
                 type="button"
                 onClick={() => setFilterMode('ALL')}
@@ -1733,7 +1741,7 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
             </div>
 
             {/* Interactive Weight Unit Switcher */}
-            <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
               {(['QUINTAL', 'KG', 'TONNE'] as DisplayWeightUnit[]).map((u) => (
                 <button
                   key={u}
@@ -1792,7 +1800,7 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 shrink-0">
+          <div className="flex flex-wrap items-center gap-3 min-w-0">
             {chartMetric !== 'VALUATION' && (
               <label className="inline-flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none">
                 <input
@@ -1805,7 +1813,7 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
               </label>
             )}
 
-            <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-xl">
               <button
                 type="button"
                 onClick={() => setChartMetric('WEIGHT')}
@@ -1848,11 +1856,10 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
             <BarChart3 className="w-8 h-8 text-blue-600 mx-auto opacity-80" />
             <div className="space-y-1">
               <div className="text-sm font-semibold text-slate-800">
-                No Agricultural Commodities Registered Yet
+                {stockStatuses.length ? 'No commodities match these filters' : 'No Agricultural Commodities Registered Yet'}
               </div>
               <p className="text-xs text-slate-500 max-w-md mx-auto">
-                All sample commodities and stock movements have been purged for production. Use the
-                buttons below to add a custom commodity or load the 11 SRS standard crops.
+                {stockStatuses.length ? 'Change the filters to see more commodities.' : 'Add a commodity or load the 11 standard crops to get started.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
@@ -1867,29 +1874,15 @@ export const StockStatusView: React.FC<StockStatusViewProps> = ({
                 <Plus className="w-3.5 h-3.5" />
                 {t(lang, 'addCommodity')}
               </button>
-              {onSeedStandardCommodities && (
+              {stockStatuses.length === 0 && canManageSettings && onSeedStandardCommodities && (
                 <button
                   type="button"
-                  onClick={async () => {
-                    try {
-                      await onSeedStandardCommodities();
-                      setFeedback({
-                        type: 'success',
-                        message:
-                          'Loaded 11 SRS Section 6.1 standard agricultural commodities with ₹0/0Q balances.',
-                      });
-                    } catch (err) {
-                      setFeedback({
-                        type: 'error',
-                        message:
-                          err instanceof Error ? err.message : 'Failed to load standard crops',
-                      });
-                    }
-                  }}
+                  onClick={loadStandardCrops}
+                  disabled={loadingCrops}
                   className="px-4 py-2.5 rounded-xl bg-emerald-600/10 border border-emerald-300/80 text-xs font-semibold text-emerald-800 hover:bg-emerald-600/15 transition-all inline-flex items-center gap-1.5"
                 >
                   <Package className="w-3.5 h-3.5 text-emerald-700" />
-                  Load 11 SRS Standard Crops (0 Stock)
+                  {loadingCrops ? 'Loading crops…' : 'Load 11 SRS Standard Crops (0 Stock)'}
                 </button>
               )}
             </div>

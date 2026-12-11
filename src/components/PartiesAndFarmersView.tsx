@@ -390,7 +390,7 @@ export const PartiesAndFarmersView: React.FC<PartiesAndFarmersViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Header & Summary Strip */}
-      <div className="glass-panel p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div className="glass-panel p-4 sm:p-6 flex flex-col gap-4">
         <div>
           <div className="text-xs font-semibold uppercase tracking-wider text-blue-600 mb-1">
             {lang === 'kn'
@@ -434,14 +434,14 @@ export const PartiesAndFarmersView: React.FC<PartiesAndFarmersViewProps> = ({
             className="btn-cupertino flex items-center gap-2 px-4 py-2.5 text-sm font-semibold"
           >
             <Plus className="w-4 h-4" />
-            <span>{lang === 'kn' ? '+ ಹೊಸ ರೈತ / ಪಾರ್ಟಿ ನೋಂದಣಿ' : '+ Register Farmer / Party'}</span>
+            <span>{lang === 'kn' ? 'ಹೊಸ ರೈತ / ಪಾರ್ಟಿ ನೋಂದಣಿ' : 'Register Farmer / Party'}</span>
           </button>
         </div>
       </div>
 
       {/* Filter & Search Bar */}
-      <div className="glass-panel p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-        <div className="segmented-control overflow-x-auto">
+      <div className="glass-panel p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="segmented-control flex-wrap">
           {[
             { id: 'ALL', label: `All (${parties.length})` },
             { id: 'FARMER', label: `Farmers (${farmerCount})` },
@@ -464,13 +464,14 @@ export const PartiesAndFarmersView: React.FC<PartiesAndFarmersViewProps> = ({
           ))}
         </div>
 
-        <div className="relative min-w-[280px]">
+        <div className="relative w-full sm:w-80">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            placeholder="Search by Farmer ID, Name, Village, Phone..."
+            aria-label="Search by farmer ID, name, village or phone"
+            placeholder="Search ID, name, village or phone"
             className="input-glass w-full pl-9 pr-4 py-2 text-sm"
           />
         </div>

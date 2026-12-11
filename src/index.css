@@ -41,6 +41,27 @@
   }
 }
 
+@layer components {
+  .glass-panel { @apply rounded-3xl; }
+  .segmented-control {
+    @apply flex min-w-0 max-w-full items-center gap-1 rounded-xl bg-slate-200/70 p-1;
+  }
+  .segmented-item {
+    @apply cursor-pointer rounded-lg px-3 py-2 font-semibold text-slate-600 hover:bg-white/60;
+  }
+  .segmented-item-active {
+    @apply bg-white text-blue-700 shadow-sm hover:bg-white;
+  }
+  .btn-cupertino, .btn-glass {
+    @apply cursor-pointer rounded-xl shadow-xs disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-cupertino { @apply bg-blue-600 text-white hover:bg-blue-500; }
+  .btn-glass { @apply border border-slate-200 bg-white/85 hover:bg-white; }
+  .input-glass {
+    @apply min-w-0 max-w-full rounded-xl border border-slate-300 bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-100 focus:outline-none;
+  }
+}
+
 .glass-panel {
   background: rgba(255, 255, 255, 0.78);
   backdrop-filter: blur(20px);

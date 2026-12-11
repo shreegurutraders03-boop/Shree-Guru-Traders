@@ -1329,7 +1329,7 @@ export const PattiAndBillingView: React.FC<PattiAndBillingViewProps> = ({
               <span className="text-xs font-mono text-blue-600 font-semibold">SGT-FP Series</span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-slate-600 mb-1">
                   Registered Farmer (ರೈತರು) *

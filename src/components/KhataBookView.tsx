@@ -153,7 +153,7 @@ export const KhataBookView: React.FC<KhataBookViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Header & Action Bar */}
-      <div className="glass-panel p-6 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+      <div className="glass-panel p-4 sm:p-6 flex flex-col gap-4">
         <div>
           <div className="text-xs font-semibold uppercase tracking-wider text-blue-600 mb-1">
             {lang === 'kn'
@@ -172,7 +172,7 @@ export const KhataBookView: React.FC<KhataBookViewProps> = ({
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="segmented-control flex-wrap">
             <button type="button" onClick={()=>setActiveTab('FARMERS')} className={'segmented-item text-xs '+(activeTab==='FARMERS'?'segmented-item-active':'')}>Farmer Khata</button>
             <button
@@ -204,7 +204,7 @@ export const KhataBookView: React.FC<KhataBookViewProps> = ({
             className="btn-cupertino flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold"
           >
             <Plus className="w-4 h-4" />
-            <span>+ Post Khata Entry</span>
+            <span>Post Khata Entry</span>
           </button>
         </div>
       </div>
@@ -319,7 +319,7 @@ export const KhataBookView: React.FC<KhataBookViewProps> = ({
       ) : (
         <div className="space-y-4">
           <div className="glass-panel p-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs font-semibold text-slate-700">
               <BookMarked className="w-4 h-4 text-blue-600" />
               <span>Filter by Ledger Account:</span>
               <select
